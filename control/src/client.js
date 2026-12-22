@@ -8,18 +8,57 @@ if (params.has('key')) {
 const config = JSON.parse(localStorage.options || '{}')
 const promptBox = document.querySelector('textarea')
 $('options').textContent =
-  'Uses paired settings · ' +
-  (config.team || []).map((a) => config.models[a] + ' / ' + (config.effort?.[a] || 'Auto')).join(' · ')
+  'Uses paired settings: ' +
+  (config.team || []).map((a) => config.models[a] + ' (' + (config.effort?.[a] || 'auto') + ')').join(', ')
 let timer,
   version = 0,
   requestId
 promptBox.oninput = () => (requestId = undefined)
+const clock = (t) =>
+  new Date(t).toLocaleString(undefined, {
+    ...(new Date(t).toDateString() === new Date().toDateString() ? {} : { weekday: 'short' }),
+    hour: 'numeric',
+    minute: '2-digit',
+  })
+function describe({ status, online, busy, deadline, wake }) {
+  if (online)
+    return [
+      'Server is on',
+      busy
+        ? 'It stays on while a task runs.'
+        : deadline > Date.now()
+          ? 'Sleeps at ' + clock(deadline) + '.'
+          : '',
+    ]
+  if (status === 'deallocated')
+    return [
+      'Server is asleep',
+      wake > Date.now() ? 'Wakes up for your next task, ' + clock(wake) + '.' : '',
+    ]
+  if (status === 'starting' || status === 'running')
+    return ['Server is waking up', 'This takes a few minutes. You can close this page.']
+  if (status === 'deallocating' || status === 'stopping')
+    return ['Server is shutting down', 'You can start it again in a minute or two.']
+  return ['Server is ' + (status || 'not responding'), '']
+}
+function showBudget(b) {
+  $('hours').textContent =
+    b.remaining <= 0
+      ? 'Azure credits are used up'
+      : b.left <= 0
+        ? 'Monthly limit reached'
+        : (b.left < 10 ? b.left.toFixed(1) : Math.floor(b.left)) + ' server hours left this month'
+  $('spent').textContent = '$' + b.spent.toFixed(2) + ' of $' + b.target.toFixed(2) + ' spent'
+  $('bar').style.width = Math.min(100, (100 * b.hours) / (b.hours + b.left || 1)) + '%'
+  $('budget').className = b.left < 5 ? 'low' : ''
+  $('budget').hidden = false
+}
 async function call(action) {
   clearTimeout(timer)
   const n = ++version
   if (!localStorage.nightshiftKey) {
     $('state').textContent = 'Pair this browser'
-    $('message').textContent = 'Open Phone launcher on your private dashboard first.'
+    $('message').textContent = 'Open the dashboard in this browser and tap Phone launcher.'
     return
   }
   const prompt = promptBox.value.trim()
@@ -34,51 +73,44 @@ async function call(action) {
   try {
     const r = await fetch('/power', {
       method: 'POST',
-      headers: { Authorization: 'Bearer ' + localStorage.nightshiftKey, 'Content-Type': 'application/json' },
+      headers: {
+        Authorization: 'Bearer ' + localStorage.nightshiftKey,
+        'Content-Type': 'application/json',
+      },
       body: JSON.stringify({ action, ...(submit ? { prompt, id: requestId, options: config } : {}) }),
     })
     if (!r.ok)
       throw Error(
         r.status === 403
-          ? 'Pair again from the private dashboard.'
-          : 'Could not contact Azure. Retry shortly.',
+          ? 'This browser’s pairing expired. Open the dashboard and tap Phone launcher.'
+          : 'Couldn’t reach Azure. Try again in a moment.',
       )
     const data = await r.json()
     if (version !== n) return
     if (data.error) throw Error(data.error)
-    const { status, budget, online, queued } = data
+    const { status, online, queued } = data
+    const asleep = status === 'deallocated' || status === 'stopped'
     $('actions').hidden = false
-    $('state').textContent = online
-      ? 'Worker online'
-      : status === 'deallocated'
-        ? 'Sleeping'
-        : status === 'running'
-          ? 'Connecting to worker…'
-          : status
-    $('budget').textContent =
-      '$' +
-      budget.spent.toFixed(2) +
-      ' of $7.50 this month · ~$' +
-      budget.remaining.toFixed(2) +
-      ' credits left · ' +
-      budget.left.toFixed(1) +
-      ' compute hours left this month (estimated)'
+    ;[$('state').textContent, $('detail').textContent] = describe(data)
+    showBudget(data.budget)
     $('dashboard').hidden = !online
-    $('wake').hidden = online || status === 'starting'
-    $('submit').textContent = online ? 'Queue task' : 'Wake & queue task'
+    $('wake').hidden = !asleep
+    $('submit').textContent = asleep ? 'Wake and queue task' : 'Queue task'
     if (submit) {
       promptBox.value = ''
       requestId = undefined
     }
-    if (queued) $('message').textContent = queued + ' saved for delivery. You can close this page.'
-    else if (online) $('message').textContent = 'Open the dashboard to check the queue or shut down.'
-    else
-      $('message').textContent =
-        status === 'deallocated' ? 'Compute is off.' : 'Allow a few minutes to start.'
-    if (queued || (!online && status !== 'deallocated')) timer = setTimeout(() => call('status'), 15000)
+    $('message').textContent = queued
+      ? queued +
+        (queued === 1 ? ' task' : ' tasks') +
+        ' saved. The server picks up new tasks once it’s awake.'
+      : ''
+    if (!asleep || queued) timer = setTimeout(() => call('status'), online && !queued ? 30000 : 15000)
   } catch (e) {
+    if (version !== n) return
     $('message').textContent = e.message
     $('state').textContent = 'Check connection'
+    $('detail').textContent = ''
   } finally {
     if (n === version) $('submit').disabled = $('wake').disabled = false
   }

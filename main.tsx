@@ -1,4 +1,7 @@
 import { Results } from './Results.tsx'
+import { CloudBar, SleepDialog } from './CloudBar.tsx'
+import type { Power } from './powerView.ts'
+import type { Target } from './github.ts'
 import React, { useEffect, useState, useRef } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
@@ -99,6 +102,11 @@ if (location.hash.length === 37) {
   window.history.replaceState(null, '', '/')
 }
 const auth = { Authorization: 'Bearer ' + (sessionStorage.astra || '') }
+// The server stays on while someone is looking. A page left open and untouched stops counting.
+let touched = Date.now()
+for (const event of ['pointerdown', 'pointermove', 'keydown', 'scroll', 'visibilitychange'])
+  addEventListener(event, () => (touched = Date.now()), { passive: true, capture: true })
+const viewing = () => document.visibilityState === 'visible' && Date.now() - touched < 30 * 60000
 async function download(id: string) {
   const r = await fetch('/job/' + id + '/patch', { headers: auth })
   if (!r.ok) throw Error('Patch unavailable')
@@ -117,101 +125,22 @@ async function api(path = '/api', data?: unknown) {
           headers: { ...auth, 'Content-Type': 'application/json' },
           body: JSON.stringify(data),
         }
-      : { headers: auth },
+      : { headers: viewing() ? { ...auth, 'X-Nightshift-Viewing': '1' } : auth },
   )
   if (r.status === 401) throw Error('locked')
   const result = await r.json()
   if (!r.ok) throw Error(result.error || 'Connection failed')
   return result
 }
-type Power = {
-  reason: string
-  now: number
-  deadline: number
-  busy: boolean
-  stopping: boolean
-  launcher: string
-  error: string
-  budget?: import('./power.ts').Budget
+type GitHubState = Target & { error: string }
+type State = {
+  power?: Power
+  github?: GitHubState
+  phone?: string
+  health: Health
+  jobs: Job[]
+  refreshing: boolean
 }
-function CloudBar({
-  power: p,
-  change,
-  offline,
-  pair,
-}: {
-  power: Power
-  change: (s: string) => void
-  offline: boolean
-  pair: () => void
-}) {
-  const b = p.budget,
-    left = Math.max(0, Math.ceil((p.deadline - p.now) / 1000))
-  const time = Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0')
-  return (
-    <section className="powercard">
-      <div className="powerhead">
-        <strong>
-          {offline
-            ? 'Cloud disconnected'
-            : p.stopping
-              ? 'Shutting down…'
-              : p.busy
-                ? p.reason
-                : p.reason + ' · Shutdown in ' + time}
-        </strong>
-        <div className="powerbuttons">
-          {offline || p.stopping ? (
-            <a href={p.launcher}>Open launcher</a>
-          ) : (
-            <>
-              <button onClick={pair}>Phone launcher ↗</button>
-              <button disabled={p.busy} onClick={() => change('keep')} title="Stay online for one hour">
-                Keep Running
-              </button>
-              <button
-                disabled={p.busy}
-                onClick={() => {
-                  if (
-                    confirm(
-                      'Stop Azure compute now? Your files stay saved. Use the paired launcher or Azure portal to start again.',
-                    )
-                  )
-                    change('shutdown')
-                }}
-              >
-                Shut Down
-              </button>
-            </>
-          )}
-        </div>
-      </div>
-      {b && (
-        <details>
-          <summary>
-            Estimated ${b.spent.toFixed(2)} / $7.50 this month · ${b.remaining.toFixed(2)} credits left
-          </summary>
-          <progress value={b.spent} max={b.target} />
-          <p>
-            {b.hours.toFixed(1)} compute hours used · {b.left.toFixed(1)} hours left in target. Includes $
-            {b.reserved.toFixed(2)} estimated fixed costs and allowance for this month.
-          </p>
-          <p>
-            Based on $100 starting credits, VM runtime, disk, IP and a $0.35 monthly service allowance.
-            Excludes other Azure usage. UTC calendar months. The launcher pauses starts at the target.
-            Running tasks can exceed it.
-          </p>
-          <p>
-            Idle shutdown after 10 minutes. Keep Running gives one hour. Azure still shuts down at 7 AM
-            Eastern. Pair your phone while online to wake the server later.
-          </p>
-        </details>
-      )}
-      {p.error && <p role="alert">{p.error}</p>}
-    </section>
-  )
-}
-type State = { power?: Power; phone?: string; health: Health; jobs: Job[]; refreshing: boolean }
 function percentage(n: number) {
   return (n > 0 && n < 1 ? '<1' : Math.floor(n)) + '%'
 }
@@ -463,7 +392,14 @@ function App() {
       </header>
       <main className={'wrap ' + (history ? 'past' : '')}>
         {state.power ? (
-          <CloudBar power={state.power} offline={offline} change={change} pair={pair} />
+          <CloudBar
+            power={state.power}
+            offline={offline}
+            busy={busy}
+            keep={() => change('keep')}
+            stop={() => show('Shut down the server?')}
+            pair={pair}
+          />
         ) : (
           offline && <p role="alert">Reconnecting to the server…</p>
         )}
@@ -651,18 +587,40 @@ function App() {
               <X />
             </button>
           </div>
+          {modal === 'Shut down the server?' && state.power && (
+            <SleepDialog
+              power={state.power}
+              busy={busy}
+              cancel={() => show('')}
+              stop={() => change('shutdown').then(() => show(''))}
+            />
+          )}
           {modal === 'Project' && (
             <>
               <h3>
                 {h.project} · {h.branch}
               </h3>
               <p>
-                {h.ref
-                  ? 'Each task gets a private copy of commit ' +
-                    h.ref.slice(0, 8) +
-                    '. Local edits and player saves stay on your machine.'
-                  : 'No Git project configured. Set ASTRA_REPO and restart.'}
+                {!h.ref
+                  ? 'No Git project configured. Set ASTRA_REPO and restart.'
+                  : state.github
+                    ? `Each task starts from the newest ${state.github.branch} work plus anything new on ${state.github.base}. If it builds and opens in both browsers, it’s added to ${state.github.branch}. Your ${state.github.base} branch is never changed.`
+                    : 'Each task gets a private copy of commit ' +
+                      h.ref.slice(0, 8) +
+                      '. Finished work stays here until you download it. GitHub isn’t connected.'}
               </p>
+              {state.github?.error && <p role="alert">{state.github.error}</p>}
+              {state.github && (
+                <a
+                  className="outline"
+                  href={`${state.github.web}/compare/${state.github.base}...${state.github.branch}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <GitBranch />
+                  Review {state.github.branch} on GitHub
+                </a>
+              )}
               <p>Build the project and capture Mossgate in Chromium and WebKit without using AI quota.</p>
               <button
                 disabled={!h.worker || !h.ref || busy}
@@ -707,10 +665,10 @@ function App() {
           {modal === 'Run options' && (
             <>
               <p>
-                Start at a specific time on this device’s clock, or leave blank to queue immediately. The
+                Start at a specific time on this device’s clock, or leave blank to queue immediately.{' '}
                 {state.power
-                  ? 'cloud launcher checks for scheduled tasks every five minutes.'
-                  : 'server must be awake.'}
+                  ? 'If the server is asleep it wakes up for the task, usually within five minutes.'
+                  : 'The server must be awake.'}
               </p>
               <input
                 aria-label="Start time"
@@ -822,6 +780,19 @@ function App() {
                       : !job.check && !route(job, h).length
                         ? 'Connect an enabled agent to start this task.'
                         : 'Ready after ' + time(job.due)}
+                </p>
+              )}
+              {job.commit && state.github && (
+                <p>
+                  <a
+                    className="outline"
+                    href={state.github.web + '/commit/' + job.commit}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    <GitBranch />
+                    Added to {state.github.branch}
+                  </a>
                 </p>
               )}
               <Results key={job.id} job={job} auth={auth} />

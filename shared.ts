@@ -44,6 +44,7 @@ export type Job = Options & {
   phase?: string
   implemented?: boolean
   summary?: string
+  commit?: string
 }
 export type Health = {
   efforts?: Record<string, string[]>

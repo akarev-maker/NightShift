@@ -7,7 +7,8 @@ import { execFile, execFileSync } from 'node:child_process'
 import { promisify } from 'node:util'
 import { randomUUID } from 'node:crypto'
 import { defaults, type Options, choices, agents, route, names, type Job, type Health } from './shared.ts'
-import { cli, probe, stop, docker, collaborate, volume, image } from './runner.ts'
+import { cli, probe, stop, docker, collaborate, changes, volume, image } from './runner.ts'
+import { GitHub } from './github.ts'
 process.umask(0o077)
 const dir = process.env.ASTRA_DATA || '.data'
 mkdirSync(dir, { recursive: true })
@@ -32,7 +33,26 @@ const h: Health = {
   branch: '',
   paused: read('paused', false),
 }
+// Present only where GitHub was connected with deploy/github.sh.
+const github = existsSync(dir + '/github.json')
+  ? new GitHub(cwd, JSON.parse(readFileSync(dir + '/github.json', 'utf8')))
+  : undefined
+let githubError = '',
+  fetched = 0
+async function pull() {
+  if (!github || Date.now() - fetched < 600000) return
+  fetched = Date.now()
+  h.branch = github.target.branch
+  try {
+    await github.fetch(1)
+    githubError = ''
+  } catch {
+    githubError = 'Could not reach GitHub. Tasks will retry when they start.'
+  }
+  h.ref = await github.latest()
+}
 function head() {
+  if (github) return
   try {
     h.branch = git('branch', '--show-current')
     h.ref = git('rev-parse', 'HEAD')
@@ -47,7 +67,7 @@ const jobs: Job[] = db
   .map((r) => JSON.parse(String(r.value)))
 const persist = (j: Job) => save('job:' + j.id, j)
 function log(j: Job, s: string) {
-  j.logs.push(s.replace(/(?:sk-|ghp_|github_pat_|Bearer )[\w.-]{12,}/gi, '[redacted]').slice(-3000))
+  j.logs.push(s.replace(/(?:sk-|gh[oprsu]_|github_pat_|Bearer )[\w.-]{12,}/gi, '[redacted]').slice(-3000))
   j.logs = j.logs.slice(-120)
   persist(j)
 }
@@ -74,6 +94,8 @@ function policy() {
   if (budgetSpent() && !decision.busy) decision.reason = 'Budget reached'
   return {
     ...decision,
+    held: power.hold > Date.now() && power.hold === decision.deadline,
+    watching: power.watching() && !budgetSpent(),
     stopping: power.stopping,
     error: power.error,
     budget: power.budget,
@@ -81,7 +103,7 @@ function policy() {
     now: Date.now(),
   }
 }
-async function shutdown() {
+async function shutdown(automatic = false) {
   if (!power || power.stopping) throw Error('Cloud power unavailable')
   const state = policy()!
   if (state.busy)
@@ -90,10 +112,18 @@ async function shutdown() {
   try {
     const result = await power.request({ action: 'sleep', wake: state.wake })
     if (!result.accepted) throw Error('A phone task is awaiting delivery. Try again after it arrives.')
+    // Azure normally ends this process within a minute or two. If it never does, become usable
+    // again so the idle timer can retry instead of leaving a paid server stuck.
+    setTimeout(() => {
+      power.stopping = false
+      power.error = 'Azure has not turned the server off yet. Trying again.'
+    }, 5 * 60000).unref()
   } catch (e) {
     power.stopping = false
-    power.error = 'Shutdown failed. Retrying in one minute.'
-    power.idle = Date.now() - 9 * 60000
+    if (automatic) {
+      power.error = 'Could not shut down. Trying again in a minute.'
+      power.idle = Date.now() - 9 * 60000
+    }
     throw e
   }
 }
@@ -151,6 +181,7 @@ async function refresh() {
   refreshing = true
   try {
     head()
+    await pull()
     await probe(h)
   } finally {
     refreshing = false
@@ -169,8 +200,15 @@ async function run(j: Job) {
   const shell = (script: string, input?: Buffer) =>
     docker(j, signal, step, ['bash', '-ec', script], undefined, input)
   j.status = 'Running'
-  phase('Starting isolated workspace · ' + j.ref.slice(0, 8))
   try {
+    if (github && !j.initialized) {
+      phase('Getting the latest from GitHub')
+      const from = await github.start()
+      h.ref = j.ref = from.ref
+      if (from.note) step(from.note)
+    }
+    signal.throwIfAborted()
+    phase('Starting isolated workspace · ' + j.ref.slice(0, 8))
     if (!j.initialized) {
       // A cancelled archive extraction is never reused as a baseline.
       await promisify(execFile)('docker', ['volume', 'rm', '-f', volume(j.id)])
@@ -211,22 +249,36 @@ async function run(j: Job) {
       j.implemented = true
       persist(j)
     }
-    if (j.check || j.qa) {
-      j.shots = []
-      phase(j.qa ? 'Running full QA' : 'Building project')
-      await shell(j.qa ? 'npm run qa' : 'npm run build')
-      phase('Checking Chromium and WebKit')
-      const result = await docker(
-        j,
-        signal,
-        step,
-        ['node', '--input-type=module'],
-        undefined,
-        readFileSync('preview.mjs'),
-      )
-      j.shots = ['chromium', 'webkit'].filter((name) => result.includes('Captured ' + name))
+    const patch = github && !j.check ? await changes(j.id) : undefined
+    // With GitHub connected, later tasks build on this one, so it has to build and open first.
+    if (j.check || j.qa || patch?.length) {
+      try {
+        j.shots = []
+        phase(j.qa ? 'Running full QA' : 'Building project')
+        await shell(j.qa ? 'npm run qa' : 'npm run build')
+        phase('Checking Chromium and WebKit')
+        const result = await docker(
+          j,
+          signal,
+          step,
+          ['node', '--input-type=module'],
+          undefined,
+          readFileSync('preview.mjs'),
+        )
+        j.shots = ['chromium', 'webkit'].filter((name) => result.includes('Captured ' + name))
+      } catch (e) {
+        // Resuming should send the agents back to fix this, not just repeat the same check.
+        if (!signal.aborted) j.implemented = false
+        throw e
+      }
     }
     signal.throwIfAborted()
+    if (github && patch) {
+      phase('Saving to GitHub')
+      j.commit = await github.publish(j.ref, patch, j.prompt)
+      if (j.commit) h.ref = j.commit
+      step(j.commit ? 'Added to ' + github.target.branch : 'No file changes to save')
+    }
     j.phase = 'Finished'
     j.status = 'Complete'
     step('Finished · ' + new Date().toISOString())
@@ -253,7 +305,7 @@ function tick() {
     if (power.stopping) return
     const decision = policy()!
     if (decision.deadline && decision.deadline <= Date.now()) {
-      void shutdown().catch(() => {})
+      void shutdown(true).catch(() => {})
       return
     }
   }
@@ -362,14 +414,18 @@ const server = createServer(async (req, res) => {
       return
     }
     if (req.method === 'GET') {
-      if (path === '/api')
+      if (path === '/api') {
+        if (power && !power.stopping && !budgetSpent() && req.headers['x-nightshift-viewing'] === '1')
+          power.present()
         return send({
           phone: paired()?.name,
           power: policy(),
+          github: github && { ...github.target, error: githubError },
           health: h,
           jobs: jobs.map(({ logs, summary, ...j }) => j),
           refreshing,
         })
+      }
       if (path.startsWith('/job/')) {
         const [, , id, action] = path.split('/')
         const j = jobs.find((t) => t.id === id)
@@ -406,24 +462,9 @@ const server = createServer(async (req, res) => {
           active !== j &&
           ['Complete', 'Failed', 'Cancelled', 'Paused'].includes(j.status)
         ) {
-          const { stdout } = await promisify(execFile)(
-            'docker',
-            [
-              'run',
-              '--rm',
-              '--network=none',
-              '--cap-drop=ALL',
-              '-v',
-              volume(id) + ':/work',
-              image,
-              'bash',
-              '-ec',
-              'git add -A && git diff --cached --binary --no-ext-diff astra-base',
-            ],
-            { timeout: 60000, maxBuffer: 50 * 1024 * 1024 },
-          )
+          const patch = await changes(id)
           res.setHeader('Content-Disposition', 'attachment; filename="astra-' + id + '.patch"')
-          res.end(stdout)
+          res.end(patch)
           return
         }
         return send(j)
@@ -483,6 +524,7 @@ const server = createServer(async (req, res) => {
       return send({ ok: true })
     }
     if (d.action === 'refresh') {
+      fetched = 0
       await refresh()
       return send(h)
     }

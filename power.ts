@@ -1,5 +1,7 @@
 import { type Job, type Health } from './shared.ts'
 const minute = 60000
+// Dollars per server hour. Matches control/src/ledger.js.
+export const hourly = 0.0752
 export type Budget = {
   hours: number
   spent: number
@@ -45,6 +47,7 @@ export class CloudPower {
   config: { url: string; worker: string; owner: string; diskChange?: number }
   idle = Date.now()
   hold = 0
+  seen = 0
   stopping = false
   checking = false
   budget?: Budget
@@ -69,6 +72,13 @@ export class CloudPower {
   }
   touch() {
     this.idle = Date.now()
+  }
+  // Someone has the dashboard on screen, which counts as activity.
+  present() {
+    this.seen = this.idle = Date.now()
+  }
+  watching(now = Date.now()) {
+    return now - this.seen < 15000
   }
   keep() {
     this.hold = Date.now() + 60 * minute

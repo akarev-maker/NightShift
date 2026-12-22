@@ -14,7 +14,7 @@ Start Docker Desktop and double-click **Astra.command** in Finder. It starts the
 
 On the private cloud dashboard choose the models, effort and team you want, then open **Phone launcher** and bookmark it in the same browser after pairing. The launcher keeps a bearer key in browser storage. Treat the pairing URL as a secret. Clearing website data requires pairing again. To refresh settings, pair again. **Nightshift.command** opens the same launcher on the Mac with default options. Use the launcher’s Start button or send a task even when the VM is off. No Terminal or Mac needs to stay open. If unpaired, start the VM from Azure or the Mac and open the dashboard with Tailscale.
 
-The Azure Function uses a managed identity scoped to this VM for reading power state, starting and deallocating. Prompt text and settings wait in private Azure Blob storage until the VM acknowledges the task ID. The launcher accepts up to 10 pending submissions and polls for status while starting. The dashboard keeps its own task history. Idle timeout is ten minutes from startup, submission or completion. Keep Running extends the deadline to at least one hour from your tap. Manual shutdown refuses active and immediately due work. Known delayed resets and future jobs are saved as a wake time and checked by a five-minute timer. Pause disables scheduled starts. Reopen the launcher to check status. The independent 7 AM Eastern shutdown can interrupt a job.
+The Azure Function uses a managed identity scoped to this VM for reading power state, starting and deallocating. Prompt text and settings wait in private Azure Blob storage until the VM acknowledges the task ID. The launcher accepts up to 10 pending submissions and polls for status while starting. The dashboard keeps its own task history. The server sleeps ten minutes after startup, the last submission or the last finished task. Having the dashboard open on screen also counts as activity, until the page has gone 30 minutes without a touch, key press or scroll. Stay on 1 hour extends the deadline to at least one hour from your tap. Manual shutdown refuses active and immediately due work. Known delayed resets and future jobs are saved as a wake time and checked by a five-minute timer. Pause disables scheduled starts. Reopen the launcher to check status. The independent 7 AM Eastern shutdown can interrupt a job.
 
 Budget estimates use calendar months in UTC, a $100 starting allocation, observed runtime at $0.0752/hour, static IP at $0.005/hour, and a 30 GB disk at $2.40/month before conversion and $1.536/month after. $0.35/month is an allowance for metered services, not guaranteed pricing. Unrelated resources, transfer, delayed state changes, storage transactions and actual provider charges can differ. The $7.50 target pauses new launcher starts and task dispatch when the estimate reaches the target including the monthly reserve. Running jobs may finish. The Azure portal and direct CLI can bypass the launcher. Keep the Azure spending limit on.
 
@@ -25,7 +25,7 @@ Use **Cloud.command** on the Mac to open the running Azure dashboard through a p
 - **CloudConnect.command** opens the subscription login flow on Azure. Finish Claude onboarding in the empty usage directory to allow its built-in usage screen to load.
 - **Cloud-start.command** verifies that the selected Azure subscription is Azure for Students with an enabled spending limit and starts astra-server. Use **Azure.command** if the Azure CLI login expires. To remove that CLI login run `docker run --rm -v astra-azure-cli:/root/.azure mcr.microsoft.com/azure-cli:latest az logout`.
 - **Cloud-stop.command** checks for unfinished jobs before deallocating the VM. It needs Docker Desktop, astra-link and the SSH key in Downloads. On the phone use the Azure portal to start or stop astra-server. Confirm the status is Stopped (deallocated) when finished. The daily shutdown at 7 AM Eastern can interrupt an active run. Review paused work on the next boot.
-- The initial Azure checkout contains only the committed Mossgate snapshot. Jobs do not sync changes between the hosts. Check the revision before starting a task. Download patches and review them against the same revision. Watch free space and remove finished workspaces after saving results.
+- The initial Azure checkout contains only the committed Mossgate snapshot. Jobs do not sync changes between the hosts. Until GitHub is connected, check the revision before starting a task, then download patches and review them against the same revision. Watch free space and remove finished workspaces after saving results.
 
 ## How tasks run
 
@@ -33,8 +33,23 @@ Use **Cloud.command** on the Mac to open the running Azure dashboard through a p
 - **Check project** installs dependencies with npm ci, builds the project and launches Chromium and WebKit. For Mossgate it clicks Play in each browser and saves screenshots in History. Other repositories get a browser launch check only. It assumes a Playwright project with a package lock. This smoke test uses no model calls. Enable **Run options → Run npm run qa** separately for full project QA.
 - The first signed-in, enabled agent in Claude → Codex → Antigravity order leads. With helpers it writes assignments, helpers work serially, and the lead integrates. Tasks run one at a time. Limit errors trigger the next lead in the same workspace. Other errors stop for inspection. The provider may reject an unavailable model. Unknown quotas stay unknown. Codex and Gemini check their reported windows, Claude reads its interactive /usage display from an empty directory. If the format changes or access fails, the signed-in badge alone does not guarantee remaining usage. Limit errors also trigger a cooldown. Usage refreshes when the worker is idle. Effort is saved per browser and copied into each job. Auto leaves the CLI default unchanged. Gemini families use the selected effort to choose the matching model ID. Codex exposes levels based on its model catalog. The dropdown also accepts a custom CLI model ID.
 - The queue and recent logs persist in SQLite. Pause holds new starts. Cancel stops the running container. Resume continues with retained files and a fresh agent invocation. A server restart parks interrupted work for review. Each run has an eight-hour timeout. Scheduling uses the browser's local time. A stopped machine must be started separately.
-- Open **History** and download a binary Git patch. Review it, then run `git apply --check /path/to/file.patch` from the original checkout before applying. Astra never applies or pushes changes itself. Delete workspaces after saving results to recover Docker disk space. Deletion is permanent.
+- Without GitHub connected, open **History** and download a binary Git patch. Review it, then run `git apply --check /path/to/file.patch` from the original checkout before applying. With GitHub connected, see the next section. Delete workspaces after saving results to recover Docker disk space. Deletion is permanent.
 - Commands run unattended with the provider permission bypass flags. Containers run as a non-root user with dropped capabilities and no mounted host project or Docker socket. They have outbound network access and each agent can read its own login volume. This is for trusted code only. Malicious code may leak credentials or modify project files used by another agent. Logs may contain private content. Keep the dashboard on loopback and avoid sharing Docker access.
+
+## Saving work to GitHub
+
+`./deploy/github.sh owner/repository base-branch` connects the Azure server to one repository. Start the server first. It creates a deploy key on the server and adds it to that repository with write access. The key does not work for any other repository and is not mounted in worker containers. GitHub does not limit a deploy key to one branch, so the branch rule below is enforced by `github.ts`, not by GitHub. The Mac dashboard is not affected.
+
+- Each task starts from the newest `nightshift` branch plus anything new on the base branch, chosen when the task starts. If the two conflict, the task starts from `nightshift` alone and says so in its log.
+- A finished task is built and opened in Chromium and WebKit. If that passes, it is committed to `nightshift`. If not, it is marked Failed and nothing is pushed. Resume sends the agents back to fix it. If only the save to GitHub failed, Resume repeats the save.
+- Astra never force pushes and never writes to the base branch. Tasks that change `.github`, `.env` or key files are not saved.
+- Review and merge `nightshift` on GitHub. After a merge the next task starts from the base branch again.
+- Each push can start the repository's own GitHub Actions, which use its Actions minutes.
+- To disconnect, delete the Nightshift server key under the repository's Settings, Deploy keys, and remove `.data/github.json` on the server.
+
+## Updating the Azure server
+
+Start the server, then run `./deploy/update.sh` to send this folder's code. It keeps the queue and sign-ins and refuses while a task is running. `./deploy/launcher.sh` publishes the phone launcher and works while the server is asleep.
 
 ## Rebuild and verify
 
@@ -47,6 +62,7 @@ docker build -t astra-worker .
 npm test
 node tests/handoff.mjs
 node tests/integration.mjs
+node tests/publish.mjs
 npm start
 ```
 

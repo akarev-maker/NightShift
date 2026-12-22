@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { meter, initial, record } from './src/ledger.js'
+import { breakdown } from '../powerView.ts'
 test('budget counts wall time once across month boundaries, deallocation and reboot', () => {
   const s = initial(),
     t = Date.parse('2027-02-01T02:00Z'),
@@ -15,4 +16,13 @@ test('budget counts wall time once across month boundaries, deallocation and reb
   assert.equal(meter(s, t + 200 * hour).left, 0)
   s.diskChange = t - 3 * hour
   assert.ok(Math.abs(meter(s, t).reserved - (1.536 + 0.35 + 28 * 24 * 0.005)) < 0.0001)
+})
+test('dashboard cost rows add up to the limit and agree with this ledger', () => {
+  const s = initial(),
+    t = Date.parse('2026-12-24T00:00Z')
+  const b = meter(s, t),
+    { rows } = breakdown(b, t)
+  assert.ok(Math.abs(rows.reduce((n, [, v]) => n + v, 0) - b.target) < 0.005)
+  assert.ok(Math.abs(rows[0][1] + rows[1][1] - b.spent) < 0.005)
+  assert.ok(Math.abs(rows[3][1] / 0.0752 - b.left) < 0.01)
 })

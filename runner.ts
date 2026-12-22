@@ -168,6 +168,26 @@ export function docker(
     if (signal.aborted) abort()
   })
 }
+// Everything the task changed since its snapshot. Bytes, since a diff is not always valid UTF-8.
+export async function changes(id: string) {
+  const { stdout } = await exec(
+    'docker',
+    [
+      'run',
+      '--rm',
+      '--network=none',
+      '--cap-drop=ALL',
+      '-v',
+      volume(id) + ':/work',
+      image,
+      'bash',
+      '-ec',
+      'git add -A && git diff --cached --binary --no-ext-diff astra-base',
+    ],
+    { timeout: 60000, maxBuffer: 50 * 1024 * 1024, encoding: 'buffer' },
+  )
+  return stdout
+}
 export function quota(e: string) {
   return /rate.?limit|usage limit|quota (exceeded|exhausted)|out of (usage|credits)|hit your limit|resource_exhausted|too many requests/i.test(
     e,
@@ -176,7 +196,7 @@ export function quota(e: string) {
 export type Call = (a: Agent, prompt: string) => Promise<string>
 export async function collaborate(j: Job, h: Health, call: Call, log: (s: string) => void) {
   const brief =
-    'Work on this task in /work. Keep all changes here. No push, deployment, billing changes, external messages or publishing. Inspect existing work before continuing. Task: ' +
+    'Work on this task in /work. Keep all changes here. Leave .github alone. No push, deployment, billing changes, external messages or publishing. Inspect existing work before continuing. Task: ' +
     j.prompt
   let context = j.logs.slice(-8).join('\n').slice(-3000)
   const block = (a: Agent, e: unknown) => {
