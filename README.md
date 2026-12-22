@@ -36,7 +36,7 @@ Use **Cloud.command** on the Mac to open the running Azure dashboard through a p
 - The first signed-in, enabled agent in Claude → Codex → Antigravity order builds. The next one reviews the diff, unless only documentation changed. The builder is called again only if the review found something. Tasks run one at a time. On a limit error the next agent takes over the same workspace. Other build errors stop for inspection, and a failed review is skipped and logged.
 - The server then checks the project without using AI: `npm run nightshift` if the project has that script, then the build and both browsers. A failure goes back to an agent once. A second failure marks the task Failed. The provider may reject an unavailable model. Unknown quotas stay unknown. Codex and Gemini check their reported windows, Claude reads its interactive /usage display from an empty directory. If the format changes or access fails, the signed-in badge alone does not guarantee remaining usage. Limit errors also trigger a cooldown. Usage refreshes when the worker is idle. Effort is saved per browser and copied into each job. Auto leaves the CLI default unchanged. Gemini families use the selected effort to choose the matching model ID. Codex exposes levels based on its model catalog. The dropdown also accepts a custom CLI model ID.
 - The queue and recent logs persist in SQLite. Pause holds new starts. Cancel stops the running container. Resume continues with retained files and a fresh agent invocation. A server restart continues interrupted work once. If it is interrupted again it waits for review. Each run has an eight-hour timeout. Scheduling uses the browser's local time. A stopped machine must be started separately.
-- Without GitHub connected, open **History** and download a binary Git patch. Review it, then run `git apply --check /path/to/file.patch` from the original checkout before applying. With GitHub connected, see the next section. Delete workspaces after saving results to recover Docker disk space. Deletion is permanent.
+- Without GitHub connected, open **History** and download a binary Git patch. Review it, then run `git apply --check /path/to/file.patch` from the original checkout before applying. With GitHub connected, see the next section. Installed dependencies are removed when a task stops, and installed again if it resumes. Delete workspaces after saving results to recover the rest of the Docker disk space. Deletion is permanent.
 - Commands run unattended with the provider permission bypass flags. Containers run as a non-root user with dropped capabilities and no mounted host project or Docker socket. They have outbound network access and each agent can read its own login volume. This is for trusted code only. Malicious code may leak credentials or modify project files used by another agent. Logs may contain private content. Keep the dashboard on loopback and avoid sharing Docker access.
 
 ## Saving work to GitHub
@@ -46,7 +46,7 @@ Use **Cloud.command** on the Mac to open the running Azure dashboard through a p
 - Each task starts from the newest `nightshift` branch plus anything new on the base branch, chosen when the task starts. If the two conflict, the task starts from `nightshift` alone and says so in its log.
 - A finished task is built and opened in Chromium and WebKit. If that passes, it is committed to `nightshift` under a title the agent wrote. If it still fails after one automatic repair, it is marked Failed and nothing is pushed. Resume sends the agents back to fix it. If only the save to GitHub failed, Resume repeats the save.
 - Astra never force pushes and never writes to the base branch. Tasks that change `.github`, `.env` or key files are not saved.
-- Review and merge `nightshift` on GitHub. After a merge the next task starts from the base branch again.
+- Review and merge `nightshift` on GitHub with **Create a merge commit**. The next task then starts from the base branch again. After a squash or rebase merge, Git no longer sees the two branches as joined, so later edits to the same lines conflict. If you squash, delete the `nightshift` branch afterwards and the next task makes a new one.
 - Each push can start the repository's own GitHub Actions, which use its Actions minutes.
 - To disconnect, delete the Nightshift server key under the repository's Settings, Deploy keys, and remove `.data/github.json` on the server.
 
@@ -64,6 +64,7 @@ npm run build
 docker build -t astra-worker .
 npm test
 node tests/handoff.mjs
+node tests/queue.mjs
 node tests/integration.mjs
 node tests/publish.mjs
 npm start

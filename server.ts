@@ -10,6 +10,7 @@ import {
   defaults,
   type Options,
   choices,
+  levels,
   agents,
   route,
   names,
@@ -161,7 +162,7 @@ async function powerSync() {
         if (jobs.filter((j) => ['Queued', 'Waiting', 'Running'].includes(j.status)).length >= 25) break
         try {
           submit({ ...opts, prompt: item.prompt }, item.id)
-        } catch {
+        } catch (e) {
           // Never silently change model, effort, or mode to run a stale launcher request.
           const j: Job = {
             ...defaults,
@@ -175,7 +176,10 @@ async function powerSync() {
             status: 'Failed',
           }
           jobs.unshift(j)
-          log(j, 'Phone settings or project unavailable. Pair again with current models and resubmit.')
+          log(
+            j,
+            'Not queued: ' + (e as Error).message + '. If your settings changed, pair the phone again.',
+          )
         }
       }
       power.ack.push(item.id)
@@ -198,6 +202,14 @@ async function refresh() {
     refreshing = false
   }
 }
+// Later pieces would start without this one and spend usage building it again.
+function holdSeries(j: Job, reason: string) {
+  for (const next of jobs)
+    if (j.series && next.series === j.series && ['Queued', 'Waiting'].includes(next.status)) {
+      next.status = 'Paused'
+      log(next, reason + ' Resume that one first.')
+    }
+}
 async function run(j: Job) {
   active = j
   controller = new AbortController()
@@ -210,6 +222,14 @@ async function run(j: Job) {
   const step = (s: string) => log(j, s)
   const shell = (script: string, input?: Buffer) =>
     docker(j, signal, step, ['bash', '-ec', script], undefined, input)
+  // Dependencies can be gigabytes and are installed again on every start, so none are kept.
+  // Has its own signal because it also runs after a cancellation.
+  const tidy = async () => {
+    if (!j.initialized) return
+    const script =
+      'if [ -f package-lock.json ] && git check-ignore -q node_modules; then rm -rf node_modules; fi'
+    await docker(j, AbortSignal.timeout(5 * 60000), step, ['bash', '-c', script]).catch(() => {})
+  }
   // Runs on the server and uses no AI. A project can add quick checks as an npm script named nightshift.
   const verify = async () => {
     j.shots = []
@@ -250,7 +270,10 @@ async function run(j: Job) {
       )
       j.initialized = true
       persist(j)
-    } else await shell('git rev-parse --verify astra-base')
+    } else {
+      // Nothing else is using this workspace, so a lock can only be left over from a sudden stop.
+      await shell('rm -f .git/index.lock; git rev-parse --verify astra-base')
+    }
     phase('Installing dependencies')
     await shell('if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; fi')
     let patch: Buffer | undefined
@@ -269,6 +292,8 @@ async function run(j: Job) {
         )
         signal.throwIfAborted()
         if (!done) {
+          await tidy()
+          signal.throwIfAborted()
           j.status = 'Waiting'
           j.due = Math.min(
             ...j.team.map((a) => h.limits[a] || Date.now() + 1800000).filter((t) => t > Date.now()),
@@ -306,6 +331,7 @@ async function run(j: Job) {
       if (j.commit) h.ref = j.commit
       step(j.commit ? 'Added to ' + github.target.branch : 'No file changes to save')
     }
+    await tidy()
     j.phase = 'Finished'
     j.status = 'Complete'
     step('Finished · ' + new Date().toISOString())
@@ -315,15 +341,11 @@ async function run(j: Job) {
         log(next, 'Continuing after the earlier piece finished.')
       }
   } catch (e) {
+    await tidy()
     if (j.status === 'Running') {
       j.status = 'Failed'
       step(String(e))
-      // Later pieces would start without this one and spend usage building it again.
-      for (const next of jobs)
-        if (j.series && next.series === j.series && ['Queued', 'Waiting'].includes(next.status)) {
-          next.status = 'Paused'
-          log(next, 'Paused because an earlier piece failed. Resume that one first.')
-        }
+      holdSeries(j, 'Paused because an earlier piece failed.')
     }
   } finally {
     clearTimeout(timer)
@@ -396,7 +418,9 @@ function create(data: any, id: string = randomUUID(), series?: string) {
   for (const a of agents) {
     const v = data.effort?.[a]
     if (v === undefined || v === '') continue
-    if (!choices(a, models[a], h).includes(v)) throw Error('Unsupported effort for ' + names[a])
+    // Codex lists its levels only after a sign-in check, which may not have passed yet after waking.
+    const known = a === 'codex' && !h.efforts ? levels : choices(a, models[a], h)
+    if (!known.includes(v)) throw Error('Unsupported effort for ' + names[a])
     effort[a] = v
   }
   const j: Job = {
@@ -409,7 +433,8 @@ function create(data: any, id: string = randomUUID(), series?: string) {
     qa: data.qa === true,
     ref: h.ref,
     check: data.check === true,
-    created: Date.now(),
+    // Always later than the last task. A tie would lose the order of pieces after a restart.
+    created: Math.max(Date.now(), (jobs[0]?.created ?? 0) + 1),
     due: Number.isFinite(data.due) ? data.due : Date.now(),
     logs: [],
     status: 'Queued',
@@ -523,6 +548,7 @@ const server = createServer(async (req, res) => {
           res.end(patch)
           return
         }
+        if (action) throw Error('Not ready yet. Try again in a moment.')
         return send(j)
       }
       const file = path === '/' ? 'index.html' : path.slice(1)
@@ -646,6 +672,7 @@ server.listen(port, '127.0.0.1', async () => {
           ? 'Interrupted again. Review partial work before resuming.'
           : 'The server restarted. Continuing from the saved files.',
       )
+      if (j.interrupted) holdSeries(j, 'Paused because an earlier piece was interrupted twice.')
       j.interrupted = true
       persist(j)
     }

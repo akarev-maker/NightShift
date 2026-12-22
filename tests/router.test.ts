@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { agents, defaults, pieces, route, type Health, type Job, type Agent } from '../shared.ts'
-import { collaborate, cli, needsReview } from '../runner.ts'
+import { collaborate, cli, needsReview, quota } from '../runner.ts'
 const code = Buffer.from('diff --git a/src/a.ts b/src/a.ts\n+1\n')
 function setup(diff = code) {
   const h: Health = {
@@ -195,4 +195,24 @@ test('effort reaches the correct provider without mixing model and flags', () =>
     'task',
   ])
   assert.ok(!cli('claude', 'haiku', 'task').includes('--effort'))
+})
+test('the limit messages each CLI really prints hand the work over', () => {
+  for (const message of [
+    "You've hit your limit · resets 8pm",
+    "You've hit your session limit · resets 3:45pm",
+    "You've hit your weekly limit · resets Mon 12:00am",
+    "You've hit your Opus limit · resets 3:45pm",
+    "You've reached your Fable limit for this week.",
+    "You've hit your usage limit.",
+    "You've reached your quota limit. Resets 5pm.",
+    'You have exhausted your quota on this model.',
+    'individual quota reached',
+  ])
+    assert.ok(quota(message), message)
+  for (const message of [
+    'Error: expected the speed limit to be 8',
+    'npm error code ELIFECYCLE',
+    'Reached the end of your list. The time limit is 45 seconds.',
+  ])
+    assert.ok(!quota(message), message)
 })

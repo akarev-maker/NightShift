@@ -189,7 +189,7 @@ export async function changes(id: string) {
   return stdout
 }
 export function quota(e: string) {
-  return /rate.?limit|usage limit|quota (exceeded|exhausted)|out of (usage|credits)|hit your limit|resource_exhausted|too many requests/i.test(
+  return /rate.?limit|usage limit|(hit|reached) your ([\w-]+ ){0,3}limit|quota (limit|reached|exceeded|exhausted)|exhausted your (quota|capacity)|out of (usage|credits|quota)|resource_exhausted|too many requests/i.test(
     e,
   )
 }

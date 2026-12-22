@@ -37,6 +37,10 @@ process.exit(spawnSync(${JSON.stringify(real)}, a, { stdio: 'inherit' }).status 
 git('.', 'init', '-q', '--bare', 'origin.git')
 git('.', 'init', '-q', '-b', 'revamp', 'owner')
 writeFileSync(join(root, 'owner/package.json'), '{"name":"t","scripts":{"build":"test ! -f broken"}}')
+writeFileSync(
+  join(root, 'owner/package-lock.json'),
+  '{"name":"t","lockfileVersion":3,"requires":true,"packages":{"":{"name":"t"}}}',
+)
 writeFileSync(join(root, 'owner/log.txt'), 'start\n')
 writeFileSync(join(root, 'owner/.gitignore'), 'node_modules\n')
 git('owner', 'add', '-A')
@@ -68,6 +72,16 @@ const proc = spawn(process.execPath, ['server.ts'], {
   },
   stdio: ['ignore', 'pipe', 'inherit'],
 })
+const inside = (id, ...cmd) =>
+  execFileSync(real, [
+    'run',
+    '--rm',
+    '--network=none',
+    '-v',
+    'astra-work-' + id + ':/work',
+    'astra-worker',
+    ...cmd,
+  ])
 const ids = []
 let headers
 const get = async (path) => (await fetch(url + path, { headers })).json()
@@ -114,6 +128,9 @@ try {
   assert.equal(repaired.ref, first.commit)
   assert.equal(wrecked.status, 'Failed')
   assert.equal(wrecked.commit, undefined)
+  // Dependencies can be gigabytes and are installed again on every start, so none are kept.
+  for (const id of queued)
+    assert.doesNotMatch(inside(id, 'ls', '-A').toString(), /node_modules/, 'Dependencies were left behind')
   const { jobs } = await get('/api')
   const pieces = jobs.filter((j) => j.series).reverse()
   ids.push(pieces[1].id)
@@ -127,6 +144,8 @@ try {
   assert.equal(git('origin.git', 'rev-parse', 'revamp'), base)
   assert.equal((await get('/api')).github.error, '')
   // Resuming the failed task sends the agent back in, then merges it with the newer work.
+  // A power cut can leave Git's lock file behind, which must not block it.
+  inside(queued[2], 'touch', '.git/index.lock')
   await fetch(url + '/api', {
     method: 'POST',
     headers: { ...headers, Origin: url, 'Content-Type': 'application/json' },
