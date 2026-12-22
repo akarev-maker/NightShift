@@ -149,8 +149,9 @@ export function CloudBar({
               check the Azure portal for the real bill.
             </p>
             <p>
-              Azure also turns the server off at 7 AM Eastern every day, even if a task is running. New
-              tasks pause at the monthly limit, but a running task can go slightly over it.
+              Azure also turns the server off at 7 AM Eastern every day. A task that was running continues
+              by itself a few minutes later. New tasks pause at the monthly limit, but a running task can go
+              slightly over it.
             </p>
           </div>
         </details>

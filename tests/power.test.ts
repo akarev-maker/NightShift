@@ -26,22 +26,23 @@ test('blocked work sleeps until first usable reset or due time, with no early wa
   assert.ok(plan([{ ...j, check: true }], blocked, now, 0, now, false).busy)
   assert.ok(plan([j], { ...blocked, limits: { claude: now + hour } }, now, 0, now, false).busy)
 })
-test('a finished task sleeps in two minutes, unless someone is there or asked it to stay on', () => {
+test('sleeps two minutes after a task or a visit, ten after starting, and later if asked to stay on', () => {
   const minute = 60000,
     state = new CloudPower({ url: '', worker: '', owner: '' })
   const left = () => {
     const t = Date.now()
     return Math.round((plan([], h, state.idle, state.hold, t, false).deadline - t) / minute)
   }
+  assert.equal(left(), 10)
   state.present()
+  assert.equal(left(), 2)
+  state.touch()
   state.finished()
   assert.equal(left(), 2)
-  state.present()
-  assert.equal(left(), 10)
-  state.finished()
   state.touch()
   assert.equal(left(), 10)
   state.keep()
   state.finished()
+  state.present()
   assert.equal(left(), 60)
 })

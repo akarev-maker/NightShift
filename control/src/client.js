@@ -7,9 +7,6 @@ if (params.has('key')) {
 }
 const config = JSON.parse(localStorage.options || '{}')
 const promptBox = document.querySelector('textarea')
-$('options').textContent =
-  'Uses paired settings: ' +
-  (config.team || []).map((a) => config.models[a] + ' (' + (config.effort?.[a] || 'auto') + ')').join(', ')
 let timer,
   version = 0,
   requestId
@@ -53,6 +50,23 @@ function showBudget(b) {
   $('budget').className = b.left < 5 ? 'low' : ''
   $('budget').hidden = false
 }
+// What the server last reported, so results can be read while it sleeps.
+function showRecent(list = []) {
+  $('recent').hidden = !list.length
+  $('tasks').replaceChildren(
+    ...list.map(({ title, status, url }) => {
+      const row = document.createElement('li'),
+        name = document.createElement(url?.startsWith('https://github.com/') ? 'a' : 'span'),
+        state = document.createElement('b')
+      if (name.href !== undefined) name.href = url
+      name.textContent = title
+      state.textContent = status === 'Complete' ? 'Done' : status
+      state.className = status
+      row.append(name, state)
+      return row
+    }),
+  )
+}
 async function call(action) {
   clearTimeout(timer)
   const n = ++version
@@ -93,6 +107,7 @@ async function call(action) {
     $('actions').hidden = false
     ;[$('state').textContent, $('detail').textContent] = describe(data)
     showBudget(data.budget)
+    showRecent(data.recent)
     $('dashboard').hidden = !online
     $('wake').hidden = !asleep
     $('submit').textContent = asleep ? 'Wake and queue task' : 'Queue task'

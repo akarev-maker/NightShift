@@ -1,7 +1,7 @@
 import { Results } from './Results.tsx'
 import { CloudBar, SleepDialog } from './CloudBar.tsx'
 import { Bell, BellHelp } from './Bell.tsx'
-import type { Power } from './powerView.ts'
+import { looking, type Power } from './powerView.ts'
 import type { Target } from './github.ts'
 import React, { useEffect, useState, useRef } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -103,11 +103,10 @@ if (location.hash.length === 37) {
   window.history.replaceState(null, '', '/')
 }
 const auth = { Authorization: 'Bearer ' + (sessionStorage.astra || '') }
-// The server stays on while someone is looking. A page left open and untouched stops counting.
 let touched = Date.now()
 for (const event of ['pointerdown', 'pointermove', 'keydown', 'scroll', 'visibilitychange'])
   addEventListener(event, () => (touched = Date.now()), { passive: true, capture: true })
-const viewing = () => document.visibilityState === 'visible' && Date.now() - touched < 30 * 60000
+const viewing = () => looking(document.visibilityState === 'visible', touched, Date.now())
 async function download(id: string) {
   const r = await fetch('/job/' + id + '/patch', { headers: auth })
   if (!r.ok) throw Error('Patch unavailable')
@@ -126,7 +125,11 @@ async function api(path = '/api', data?: unknown) {
           headers: { ...auth, 'Content-Type': 'application/json' },
           body: JSON.stringify(data),
         }
-      : { headers: viewing() ? { ...auth, 'X-Nightshift-Viewing': '1' } : auth },
+      : {
+          headers: viewing() ? { ...auth, 'X-Nightshift-Viewing': '1' } : auth,
+          // A sleeping server never answers, so stop waiting and say so.
+          signal: AbortSignal.timeout(path === '/api' ? 5000 : 20000),
+        },
   )
   if (r.status === 401) throw Error('locked')
   const result = await r.json()
@@ -136,6 +139,7 @@ async function api(path = '/api', data?: unknown) {
 type GitHubState = Target & { error: string }
 type State = {
   power?: Power
+  options?: Options | null
   github?: GitHubState
   phone?: string
   push: string
@@ -204,19 +208,46 @@ function App() {
     [busy, lock] = useState(false)
   const canvas = useRef<HTMLCanvasElement>(null),
     dialog = useRef<HTMLDialogElement>(null)
+  // The server keeps one set of agent settings for every device. Take them on opening or coming back.
+  const settled = useRef(false),
+    syncing = useRef(false)
   async function sync() {
+    if (document.hidden) return
+    syncing.current = true
     try {
-      set(await api())
+      const next: State = await api()
+      set(next)
       disconnected(false)
+      if (next.power) localStorage.launcher = next.power.launcher
+      if (!settled.current) {
+        settled.current = true
+        if (next.options) edit(next.options)
+        else await api('/api', { ...config, action: 'options' }).catch(() => {})
+      }
     } catch (e) {
       secure(String(e).includes('locked'))
       disconnected(true)
+    } finally {
+      syncing.current = false
     }
+  }
+  function tune(next: Options) {
+    settled.current = true
+    edit(next)
+    api('/api', { ...next, action: 'options' }).catch((e) => report(String(e)))
   }
   useEffect(() => {
     sync()
-    let t = setInterval(sync, 2300)
-    return () => clearInterval(t)
+    const t = setInterval(() => syncing.current || sync(), 2300)
+    const back = () => {
+      if (document.hidden) settled.current = false
+      else sync()
+    }
+    document.addEventListener('visibilitychange', back)
+    return () => {
+      clearInterval(t)
+      document.removeEventListener('visibilitychange', back)
+    }
   }, [])
   useEffect(() => {
     if (!canvas.current) return
@@ -240,6 +271,7 @@ function App() {
     if (!modal.startsWith('job/')) return
     let live = true
     const load = () =>
+      !document.hidden &&
       api('/' + modal)
         .then((j) => {
           if (live) inspect(j)
@@ -254,7 +286,17 @@ function App() {
   }, [modal])
   if (locked)
     return <p className="loading">Open Astra.command in your Astra folder to unlock this workspace.</p>
-  if (!state) return <p className="loading">{offline ? 'Reconnecting to Astra…' : 'Opening Nightshift…'}</p>
+  if (!state)
+    return offline && localStorage.launcher ? (
+      <div className="loading">
+        <h1>The server is asleep</h1>
+        <p>Start it from the launcher. You can also read recent results or send a task there.</p>
+        <a href={localStorage.launcher}>Open launcher</a>
+        <p>If the server is on, check that Tailscale is connected.</p>
+      </div>
+    ) : (
+      <p className="loading">{offline ? 'Reconnecting to Astra…' : 'Opening Nightshift…'}</p>
+    )
   const { jobs, health: h } = state,
     ready = route(config, h),
     list = jobs.filter((j) => history === ['Complete', 'Failed', 'Cancelled'].includes(j.status))
@@ -294,7 +336,7 @@ function App() {
   }
   const send = () => prompt.trim() && change('add', { ...config, prompt, due: Date.parse(date) })
   const update = (a: Agent, v: string) =>
-    edit({ ...config, effort: { ...config.effort, [a]: '' }, models: { ...config.models, [a]: v } })
+    tune({ ...config, effort: { ...config.effort, [a]: '' }, models: { ...config.models, [a]: v } })
   const family = (m: string) =>
     m.replace(/^(gemini-(?:helium|4-hydrogen))-(?:low|medium|high|xhigh)$/, '$1')
   const builtin = (a: Agent) => a === 'agy' && family(config.models[a]) !== config.models[a]
@@ -446,7 +488,7 @@ function App() {
                           e.target.value === 'custom'
                             ? show(names[a])
                             : a === 'agy' && ['gemini-helium', 'gemini-4-hydrogen'].includes(e.target.value)
-                              ? edit({
+                              ? tune({
                                   ...config,
                                   models: { ...config.models, agy: e.target.value + '-high' },
                                   effort: { ...config.effort, agy: 'high' },
@@ -478,7 +520,7 @@ function App() {
                         value={config.effort?.[a] || (builtin(a) ? config.models[a].split('-').at(-1) : '')}
                         disabled={!choices(a, config.models[a], h).length}
                         onChange={(e) =>
-                          edit({
+                          tune({
                             ...config,
                             models: builtin(a)
                               ? { ...config.models, agy: family(config.models.agy) + '-' + e.target.value }
@@ -518,7 +560,7 @@ function App() {
                   ? 'Updating…'
                   : jobs.some((j) => j.status === 'Running')
                     ? 'Updates after this task'
-                    : 'Updates every minute while idle'}
+                    : 'Updates every 5 minutes while idle'}
               </p>
             )}
           </>
@@ -667,7 +709,7 @@ function App() {
                     checked={config.team.includes(a)}
                     disabled={config.team.length === 1 && config.team.includes(a)}
                     onChange={() =>
-                      edit({
+                      tune({
                         ...config,
                         team: agents.filter((x) =>
                           x === a ? !config.team.includes(x) : config.team.includes(x),
@@ -699,7 +741,7 @@ function App() {
                 <input
                   type="checkbox"
                   checked={config.qa}
-                  onChange={() => edit({ ...config, qa: !config.qa })}
+                  onChange={() => tune({ ...config, qa: !config.qa })}
                 />
               </label>
               <button className="primary" onClick={() => show('')}>
@@ -883,4 +925,5 @@ function App() {
     </>
   )
 }
+navigator.serviceWorker?.register('/sw.js').catch(() => {})
 createRoot(document.getElementById('root')!).render(<App />)

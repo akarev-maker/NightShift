@@ -106,7 +106,9 @@ export function cli(a: Agent, m: string, p: string, effort?: string) {
   const model = m === 'default' ? [] : ['--model', m]
   if (a === 'codex')
     return ['codex', 'exec', '--dangerously-bypass-approvals-and-sandbox', ...model, ...flags, p]
-  return [a, '--dangerously-skip-permissions', ...model, ...flags, '-p', p]
+  // Plain output stays silent until Claude is done, which can take an hour.
+  const live = a === 'claude' ? ['--output-format', 'stream-json', '--verbose'] : []
+  return [a, '--dangerously-skip-permissions', ...live, ...model, ...flags, '-p', p]
 }
 export const stop = async (id: string) => {
   await exec('docker', ['rm', '-f', 'astra-' + id], { timeout: 12000 }).catch(() => {})
@@ -133,7 +135,10 @@ export function docker(
       ...cmd,
     ])
     let out = '',
-      err = ''
+      err = '',
+      rest = '',
+      answer: string | undefined,
+      failed = false
     // Docker may not have reserved the container name when cancellation arrives.
     let closed = false
     let stopping: Promise<void> | undefined
@@ -148,22 +153,41 @@ export function docker(
     signal.addEventListener('abort', abort, { once: true })
     child.stdin.on('error', () => {})
     child.stdin.end(input)
-    function record(b: Buffer) {
-      const s = b.toString().replace(/\x1b\[[\d;]*m/g, '')
+    function record(text: string) {
+      const s = text.replace(/\x1b\[[\d;]*m/g, '')
       step(s.slice(-2500))
       return s
     }
-    child.stdout.on('data', (b) => (out = (out + record(b)).slice(-16000)))
-    child.stderr.on('data', (b) => (err = (err + record(b)).slice(-8000)))
+    function follow(line: string) {
+      const s = claudeStep(line)
+      if (s.log) out = (out + record(s.log) + '\n').slice(-16000)
+      if (s.answer !== undefined) {
+        answer = s.answer
+        failed = !!s.failed
+      }
+    }
+    child.stdout.setEncoding('utf8').on('data', (s: string) => {
+      if (a !== 'claude') {
+        out = (out + record(s)).slice(-16000)
+        return
+      }
+      const lines = (rest + s).split('\n')
+      rest = lines.pop()!
+      lines.forEach(follow)
+    })
+    child.stderr.setEncoding('utf8').on('data', (s: string) => (err = (err + record(s)).slice(-8000)))
     child.on('error', reject)
     child.on('close', async (code) => {
       closed = true
+      follow(rest)
       await stopping
       signal.removeEventListener('abort', abort)
       if (signal.aborted) reject(signal.reason)
-      else if (code !== 0)
-        reject(new Error((err + '\n' + out).trim().slice(-3000) || 'Worker exited ' + code))
-      else resolve(out)
+      else if (code !== 0 || failed) {
+        // The reason can be at the end of either one.
+        const why = [err, answer ?? out].map((s) => s.trim().slice(-2400)).filter(Boolean)
+        reject(new Error(why.join('\n') || 'Worker exited ' + code))
+      } else resolve(answer ?? out)
     })
     if (signal.aborted) abort()
   })
@@ -188,6 +212,29 @@ export async function changes(id: string) {
   )
   return stdout
 }
+// Claude reports each step as a line of JSON. This keeps what is worth reading and the final answer.
+export function claudeStep(line: string): { log?: string; answer?: string; failed?: boolean } {
+  let e: any
+  try {
+    e = JSON.parse(line)
+  } catch {
+    return line.trim() ? { log: line } : {}
+  }
+  if (e?.type === 'result')
+    return { answer: String(e.result ?? e.errors?.join('\n') ?? e.subtype), failed: !!e.is_error }
+  if (e?.type !== 'assistant') return {}
+  const log = (e.message?.content ?? [])
+    .map((c: any) => {
+      if (c.type === 'text') return c.text
+      if (c.type !== 'tool_use') return ''
+      const { file_path, command, pattern, description } = c.input ?? {}
+      const about = String(file_path ?? command ?? pattern ?? description ?? '').replace('/work/', '')
+      return c.name + (about && ' · ' + about.slice(0, 200))
+    })
+    .filter(Boolean)
+    .join('\n')
+  return log ? { log } : {}
+}
 export function quota(e: string) {
   return /rate.?limit|usage limit|(hit|reached) your ([\w-]+ ){0,3}limit|quota (limit|reached|exceeded|exhausted)|exhausted your (quota|capacity)|out of (usage|credits|quota)|resource_exhausted|too many requests/i.test(
     e,
@@ -201,6 +248,7 @@ const rules = `You are a Nightshift agent, running unattended in a fresh chat. /
 - Spend usage carefully. Do not start subagents. Search before opening files, read only the parts of long files you need, and keep command output short.`
 const building = `
 - Run only the tests for what you changed. Nightshift runs the project's wider checks afterwards without using AI and sends back any failure. Another agent may review your changes, so do not arrange a review.
+- If the change can be seen on screen, check it the way a user would: open it in Chromium with Playwright, take one screenshot, look at it and fix what is wrong. The browsers are installed.
 - If the task is open, such as "continue", take the first unfinished item in the project's next steps and finish one piece of it that works on its own. Leave the rest for the next chat.
 - Before you finish, update the project's progress notes so the next chat can continue from them alone: what works now, what you did not verify and the next step. Edit what is there instead of adding a log.
 - End your final message with a short summary, then one last line that starts with "Title: " and says what changed in under 70 characters.`
@@ -219,8 +267,8 @@ export async function collaborate(
   // Tries agents in order. One that hits its limit is skipped, and the next takes over its files.
   async function relay(prompt: (takeover: boolean) => string, lead: boolean, skip?: Agent) {
     let takeover = false
-    for (const a of agents) {
-      if (a === skip || !route(j, h).includes(a)) continue
+    for (const a of route(j, h)) {
+      if (a === skip) continue
       const resumed = takeover || (lead && !!j.lead)
       if (lead) j.lead = a
       try {

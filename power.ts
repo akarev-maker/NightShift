@@ -73,13 +73,14 @@ export class CloudPower {
   touch() {
     this.idle = Date.now()
   }
-  // Two minutes are enough to queue a follow-up. Anyone watching resets this to ten straight away.
+  // Two minutes are enough to queue a follow-up. Starting the server or sending a task allows ten.
   finished() {
     this.idle = Date.now() - 8 * minute
   }
-  // Someone has the dashboard on screen, which counts as activity.
+  // Someone has the dashboard on screen. This repeats while they look, so the two minutes start when they leave.
   present() {
-    this.seen = this.idle = Date.now()
+    this.seen = Date.now()
+    this.finished()
   }
   watching(now = Date.now()) {
     return now - this.seen < 15000

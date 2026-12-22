@@ -46,3 +46,12 @@ export function record(s, status, now) {
   if (['starting', 'running'].includes(status) && last[1]) s.runs.push([now])
   if (status === 'deallocated') s.stopRequested = 0
 }
+// Running, but nothing has reported in for half an hour, so nothing would ever turn it off.
+export function silent(s, now) {
+  return now - Math.max(s.last || 0, s.runs.at(-1)[0]) > 30 * 60000
+}
+// Azure's daily shutdown at 7 AM Eastern interrupted a task. A stop at any other time was somebody's choice.
+export function cutOff(s) {
+  const time = new Date(s.last || 0).toLocaleTimeString('en-GB', { timeZone: 'America/New_York' })
+  return !!s.busy && /^(06:59|07:[0-2]\d)/.test(time)
+}

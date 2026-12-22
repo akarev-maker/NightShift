@@ -23,7 +23,8 @@ async function setup(t, queue = [], docker = 'exit 1', env = {}) {
   const launcher = createServer(async (req, res) => {
     let body = ''
     for await (const chunk of req) body += chunk
-    const { ack = [] } = JSON.parse(body)
+    const { ack = [], recent } = JSON.parse(body)
+    if (recent) server.recent = recent
     queue = queue.filter((j) => !ack.includes(j.id))
     res.end(JSON.stringify({ queue, budget: { left: 50, remaining: 50 } }))
   }).listen(0, '127.0.0.1')
@@ -80,6 +81,7 @@ async function setup(t, queue = [], docker = 'exit 1', env = {}) {
       db.close()
     },
     delivered: () => queue.length === 0,
+    deliver: (item) => queue.push(item),
   }
   t.after(async () => {
     await server.close()
@@ -140,6 +142,31 @@ test('a phone message that cannot be queued says why', async (t) => {
   const job = await server.job(id)
   assert.equal(job.status, 'Failed')
   assert.match(job.logs.join('\n'), /Unsupported effort for Claude Code/)
+})
+test('a phone message uses the models last chosen on the dashboard, not the ones from pairing', async (t) => {
+  const id = randomUUID()
+  const server = await setup(t)
+  const chosen = {
+    team: ['claude'],
+    models: { ...settings.models, claude: 'opus' },
+    effort: { claude: 'max' },
+  }
+  assert.ok((await server.post({ ...chosen, team: [], action: 'options' })).error)
+  assert.ok((await server.post({ ...chosen, action: 'options' })).ok)
+  await server.close()
+  server.deliver({ id, prompt: 'Fix it', options: settings })
+  await server.open()
+  await until(server.delivered)
+  const job = await server.job(id)
+  assert.deepEqual([job.team, job.models.claude, job.effort], [['claude'], 'opus', { claude: 'max' }])
+  const state = await (await fetch(url + '/api', { headers: server.headers() })).json()
+  assert.equal(state.options.models.claude, 'opus', 'Another device starts with the same settings')
+})
+test('the launcher hears what happened, so results can be read while the server sleeps', async (t) => {
+  const server = await setup(t, [], '[ "$1" = image ]')
+  await server.add({ prompt: 'Check the build', check: true })
+  await until(() => server.recent?.[0]?.status === 'Failed')
+  assert.deepEqual(server.recent, [{ title: 'Check the build', status: 'Failed' }])
 })
 test('changes asked for too early are an error, never a file with the wrong contents', async (t) => {
   const server = await setup(t)

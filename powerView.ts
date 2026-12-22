@@ -14,6 +14,9 @@ export type Power = {
   budget?: Budget
 }
 const minute = 60000
+// The server stays on while someone is looking. A page left open and untouched stops counting.
+export const looking = (visible: boolean, touched: number, now: number) =>
+  visible && now - touched < 10 * minute
 export const clock = (t: number, now: number) => {
   const time = new Date(t).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
   const midnight = new Date(now)
@@ -55,7 +58,7 @@ export function describe(p: Power, now: number, offline: boolean) {
       up: Math.min(1, left / (60 * minute)),
     }
   if (p.watching)
-    return { title: 'On while you’re here', detail: 'Sleeps 10 minutes after you leave this page.', up: 1 }
+    return { title: 'On while you’re here', detail: 'Sleeps 2 minutes after you leave this page.', up: 1 }
   const s = Math.ceil(left / 1000)
   return {
     title: 'Sleeps in ' + Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'),

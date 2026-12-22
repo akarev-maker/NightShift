@@ -459,6 +459,25 @@ form button {
 .loading {
   text-align: center;
   margin: 30vh auto;
+  padding: 0 20px;
+  max-width: 440px;
+  line-height: 1.5;
+}
+.loading h1 {
+  font-size: 26px;
+  margin: 0;
+  max-width: none;
+  text-shadow: none;
+}
+.loading a {
+  display: inline-block;
+  margin: 8px 0;
+  padding: 13px 22px;
+  border-radius: 12px;
+  background: #365bea;
+  color: white;
+  font-weight: 600;
+  text-decoration: none;
 }
 @media (max-width: 900px) {
   article {

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { announcement } from '../push.ts'
+import { announcement, stranded } from '../push.ts'
 import { defaults, type Job } from '../shared.ts'
 const now = Date.now()
 const job = (fields: Partial<Job>) => ({ ...defaults, prompt: 'continue', due: now, ...fields }) as Job
@@ -30,4 +30,12 @@ test('a task that needs the owner is announced at once, and a cancelled one neve
   assert.equal(announcement(job({ status: 'Paused' }), [], false, 0, now)?.body, 'Paused: continue')
   for (const status of ['Cancelled', 'Waiting', 'Queued'] as const)
     assert.equal(announcement(job({ status }), [], false, 0, now), undefined)
+})
+test('going to sleep with work that cannot start tells the owner', () => {
+  const job = { status: 'Queued', due: 1 } as Job
+  assert.equal(stranded([job], 'Idle', 2), undefined)
+  assert.equal(stranded([], 'Worker unavailable', 2), undefined)
+  assert.equal(stranded([{ ...job, due: 9 }], 'Worker unavailable', 2), undefined)
+  assert.match(stranded([job], 'Worker unavailable', 2)!.body, /^A task can’t start/)
+  assert.match(stranded([job, job], 'Worker unavailable', 2)!.body, /^2 tasks can’t start/)
 })

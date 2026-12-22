@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { agents, defaults, pieces, route, type Health, type Job, type Agent } from '../shared.ts'
-import { collaborate, cli, needsReview, quota } from '../runner.ts'
+import { agents, choices, defaults, pieces, route, type Health, type Job, type Agent } from '../shared.ts'
+import { claudeStep, collaborate, cli, needsReview, quota } from '../runner.ts'
 const code = Buffer.from('diff --git a/src/a.ts b/src/a.ts\n+1\n')
 function setup(diff = code) {
   const h: Health = {
@@ -233,4 +233,57 @@ test('the limit messages each CLI really prints hand the work over', () => {
     'Reached the end of your list. The time limit is 45 seconds.',
   ])
     assert.ok(!quota(message), message)
+})
+test('an agent that is almost out of usage goes last, until its window resets', async () => {
+  const { h, calls, run } = setup()
+  const now = Date.now()
+  const window = (label: string, left: number, reset = now + 3600000) => [{ label, left, reset }]
+  h.windows = { claude: window('5 hours', 6) }
+  assert.deepEqual(route(defaults, h), ['codex', 'agy', 'claude'])
+  await run((a, p) => (review(p) ? 'NO FINDINGS' : 'done'))
+  assert.deepEqual(calls, ['codex', 'agy'])
+  h.windows = { claude: window('5 hours', 6, now - 1000) }
+  assert.deepEqual(route(defaults, h), agents)
+  // A few percent of a week is still several tasks.
+  h.windows = { claude: window('Weekly', 6) }
+  assert.deepEqual(route(defaults, h), agents)
+  h.windows = { claude: window('Weekly', 2) }
+  assert.deepEqual(route(defaults, h), ['codex', 'agy', 'claude'])
+  // Being low never leaves a task without an agent.
+  h.available = ['claude']
+  assert.deepEqual(route(defaults, h), ['claude'])
+})
+test('every current Claude model offers all five effort levels', () => {
+  const all = ['low', 'medium', 'high', 'xhigh', 'max']
+  for (const m of ['opus', 'sonnet', 'fable', 'haiku'])
+    assert.deepEqual(choices('claude', m, setup().h), all, m)
+  assert.deepEqual(choices('claude', 'claude-haiku-4-5', setup().h), [])
+})
+test('Claude steps become a readable log, and the last one is the answer', () => {
+  const step = (e: object) => claudeStep(JSON.stringify(e))
+  const says = (...content: object[]) => step({ type: 'assistant', message: { content } })
+  assert.deepEqual(says({ type: 'text', text: 'Drawing the crow.' }), { log: 'Drawing the crow.' })
+  assert.deepEqual(
+    says(
+      { type: 'thinking', thinking: 'private' },
+      { type: 'tool_use', name: 'Edit', input: { file_path: '/work/src/crow.ts', old_string: 'a' } },
+      {
+        type: 'tool_use',
+        name: 'Bash',
+        input: { command: 'npx vitest run crow', description: 'Test the crow' },
+      },
+    ),
+    { log: 'Edit · src/crow.ts\nBash · npx vitest run crow' },
+  )
+  assert.deepEqual(
+    step({ type: 'user', message: { content: [{ type: 'tool_result', content: 'x' }] } }),
+    {},
+  )
+  assert.deepEqual(step({ type: 'result', is_error: false, result: 'Done' }), {
+    answer: 'Done',
+    failed: false,
+  })
+  const limit = step({ type: 'result', is_error: true, result: "You've hit your limit · resets 8pm" })
+  assert.ok(limit.failed && quota(limit.answer!))
+  assert.deepEqual(claudeStep('plain warning'), { log: 'plain warning' })
 })

@@ -6,6 +6,7 @@ import { homedir } from 'node:os'
 import { execFile, execFileSync } from 'node:child_process'
 import { promisify } from 'node:util'
 import { randomUUID } from 'node:crypto'
+import { gzipSync } from 'node:zlib'
 import {
   defaults,
   type Options,
@@ -20,7 +21,7 @@ import {
 } from './shared.ts'
 import { cli, probe, stop, docker, collaborate, changes, volume, image } from './runner.ts'
 import { GitHub } from './github.ts'
-import { announcement, device, newKeys, push, type Device, type Keys, type Note } from './push.ts'
+import { announcement, device, newKeys, push, stranded, type Device, type Keys, type Note } from './push.ts'
 process.umask(0o077)
 const dir = process.env.ASTRA_DATA || '.data'
 mkdirSync(dir, { recursive: true })
@@ -79,11 +80,25 @@ const jobs: Job[] = db
   .map((r) => JSON.parse(String(r.value)) as Job)
   .sort((a, b) => b.created - a.created)
 const persist = (j: Job) => save('job:' + j.id, j)
-function log(j: Job, s: string) {
+function append(j: Job, s: string) {
   j.logs.push(s.replace(/(?:sk-|gh[oprsu]_|github_pat_|Bearer )[\w.-]{12,}/gi, '[redacted]').slice(-3000))
   j.logs = j.logs.slice(-120)
+}
+function log(j: Job, s: string) {
+  append(j, s)
   persist(j)
 }
+// Tools can print many times a second. Saving every line would make the server wait for its disk each time.
+let saving: NodeJS.Timeout | undefined
+function output(j: Job, s: string) {
+  append(j, s)
+  saving ??= setTimeout(() => {
+    saving = undefined
+    persist(j)
+  }, 1000)
+}
+// The models, effort and team last chosen on any dashboard. Phone tasks use them too.
+let chosen = read<Options | null>('options', null)
 const pushKeys = read<Keys | null>('push-keys', null) ?? newKeys()
 save('push-keys', pushKeys)
 let devices = read<Device[]>('push-devices', []),
@@ -93,19 +108,23 @@ async function tell(list: Device[], note: Note) {
   const gone = await push(list, pushKeys, note)
   if (gone.length) setDevices(devices.filter((d) => !gone.includes(d.endpoint)))
 }
+const saved = (j: Job) => (j.commit && github ? github.target.web + '/commit/' + j.commit : undefined)
+// Shown by the launcher, so reading results does not mean paying to wake this server.
+const recent = () =>
+  jobs
+    .filter(
+      (j) =>
+        ['Running', 'Complete', 'Failed'].includes(j.status) || (j.status === 'Paused' && j.initialized),
+    )
+    .slice(0, 5)
+    .map((j) => ({ title: (j.title || j.prompt).slice(0, 140), status: j.status, url: saved(j) }))
 function announce(j: Job) {
   if (j.status === 'Complete') finished++
   const text = announcement(j, jobs, h.paused, finished)
   if (!text) return
   if (j.status === 'Complete') finished = 0
   // The server sleeps soon after this, so the link has to work without it.
-  const url =
-    j.commit && github
-      ? github.target.web + '/commit/' + j.commit
-      : power
-        ? power.config.url + '/home'
-        : '/'
-  void tell(devices, { ...text, url })
+  void tell(devices, { ...text, url: saved(j) ?? (power ? power.config.url + '/home' : '/') })
 }
 let active: Job | undefined,
   controller: AbortController | undefined,
@@ -148,6 +167,8 @@ async function shutdown(automatic = false) {
   try {
     const result = await power.request({ action: 'sleep', wake: state.wake })
     if (!result.accepted) throw Error('A phone task is awaiting delivery. Try again after it arrives.')
+    const note = automatic && stranded(jobs, state.reason)
+    if (note) void tell(devices, { ...note, url: power.config.url + '/home' })
     // Azure normally ends this process within a minute or two. If it never does, become usable
     // again so the idle timer can retry instead of leaving a paid server stuck.
     setTimeout(() => {
@@ -173,6 +194,7 @@ async function powerSync() {
       deadline: state.deadline,
       wake: state.wake,
       busy: state.busy,
+      recent: recent(),
       ack: power.ack,
       diskChange: power.config.diskChange,
     })
@@ -182,12 +204,12 @@ async function powerSync() {
     power.error = ''
     for (const item of result.queue) {
       if (!jobs.some((j) => j.id === item.id)) {
-        const opts = item.options || defaults
+        const opts = chosen ?? item.options ?? defaults
         if (jobs.filter((j) => ['Queued', 'Waiting', 'Running'].includes(j.status)).length >= 25) break
         try {
           submit({ ...opts, prompt: item.prompt }, item.id)
         } catch (e) {
-          // Never silently change model, effort, or mode to run a stale launcher request.
+          // Never silently change model, effort or mode to make a request fit.
           const j: Job = {
             ...defaults,
             id: item.id,
@@ -200,10 +222,7 @@ async function powerSync() {
             status: 'Failed',
           }
           jobs.unshift(j)
-          log(
-            j,
-            'Not queued: ' + (e as Error).message + '. If your settings changed, pair the phone again.',
-          )
+          log(j, 'Not queued: ' + (e as Error).message + '. Check the agent settings on the dashboard.')
           announce(j)
         }
       }
@@ -244,7 +263,7 @@ async function run(j: Job) {
     j.phase = name
     log(j, name)
   }
-  const step = (s: string) => log(j, s)
+  const step = (s: string) => output(j, s)
   const shell = (script: string, input?: Buffer) =>
     docker(j, signal, step, ['bash', '-ec', script], undefined, input)
   // Dependencies can be gigabytes and are installed again on every start, so none are kept.
@@ -339,7 +358,7 @@ async function run(j: Job) {
         if (signal.aborted || j.check) throw e
         // One automatic repair with only the failure as context. A second failure waits for Resume.
         j.implemented = false
-        j.findings = 'The project check failed:\n' + String(e).slice(-3000)
+        j.findings = 'The project check failed:\n' + String(e).slice(-5000)
         if (j.repaired) throw e
         j.repaired = true
         step('The check failed. Sending the failure back to be fixed.')
@@ -424,22 +443,15 @@ function submit(data: any, id: string = randomUUID()) {
   for (let i = 1; i < count; i++) create(piece, randomUUID(), id)
   return id
 }
-function create(data: any, id: string = randomUUID(), series?: string) {
-  if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id)) throw Error('Invalid task ID')
-  const { team, models, prompt } = data
-  if (jobs.filter((j) => ['Queued', 'Waiting', 'Running'].includes(j.status)).length >= 25)
-    throw Error('Queue is full')
+function settings(data: any): Options {
+  const { team, models } = data
   if (
-    !h.ref ||
-    typeof prompt !== 'string' ||
-    !prompt.trim() ||
-    prompt.length > 16000 ||
     !Array.isArray(team) ||
     !team.length ||
     !team.every((a) => agents.includes(a)) ||
     !agents.every((a) => typeof models?.[a] === 'string' && /^[\w][\w.:/-]{0,95}$/.test(models[a]))
   )
-    throw Error('Check project, prompt, agents and model IDs')
+    throw Error('Check agents and model IDs')
   const effort: Options['effort'] = {}
   for (const a of agents) {
     const v = data.effort?.[a]
@@ -449,14 +461,20 @@ function create(data: any, id: string = randomUUID(), series?: string) {
     if (!known.includes(v)) throw Error('Unsupported effort for ' + names[a])
     effort[a] = v
   }
+  return { team, models, effort, qa: data.qa === true }
+}
+function create(data: any, id: string = randomUUID(), series?: string) {
+  if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id)) throw Error('Invalid task ID')
+  const { prompt } = data
+  if (jobs.filter((j) => ['Queued', 'Waiting', 'Running'].includes(j.status)).length >= 25)
+    throw Error('Queue is full')
+  if (!h.ref || typeof prompt !== 'string' || !prompt.trim() || prompt.length > 16000)
+    throw Error('Check project and prompt')
   const j: Job = {
-    effort,
+    ...settings(data),
     id,
     series,
-    team,
-    models,
     prompt: prompt.trim(),
-    qa: data.qa === true,
     ref: h.ref,
     check: data.check === true,
     // Always later than the last task. A tie would lose the order of pieces after a restart.
@@ -489,9 +507,17 @@ const server = createServer(async (req, res) => {
     'Content-Security-Policy',
     "default-src 'self'; img-src 'self' blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
   )
+  // Phones load the dashboard over mobile data.
+  const reply = (body: string | Buffer) => {
+    if (/\bgzip\b/.test(String(req.headers['accept-encoding']))) {
+      res.setHeader('Content-Encoding', 'gzip')
+      body = gzipSync(body)
+    }
+    res.end(body)
+  }
   const send = (data: any) => {
     res.setHeader('Content-Type', 'application/json')
-    res.end(JSON.stringify(data))
+    reply(JSON.stringify(data))
   }
   try {
     const path = req.url || '/'
@@ -527,6 +553,7 @@ const server = createServer(async (req, res) => {
         return send({
           phone: paired()?.name,
           push: pushKeys.publicKey,
+          options: chosen,
           power: policy(),
           github: github && { ...github.target, error: githubError },
           health: h,
@@ -599,7 +626,7 @@ const server = createServer(async (req, res) => {
           } as any
         )[file.split('.').pop()!],
       )
-      res.end(readFileSync('dist/' + file))
+      reply(readFileSync('dist/' + file))
       return
     }
     if (
@@ -652,6 +679,9 @@ const server = createServer(async (req, res) => {
       power?.touch()
       h.paused = !!d.value
       save('paused', h.paused)
+    } else if (d.action === 'options') {
+      chosen = settings(d)
+      save('options', chosen)
     } else if (d.action === 'add') {
       head()
       return send({ id: submit(d) })
@@ -715,11 +745,16 @@ server.listen(port, '127.0.0.1', async () => {
       persist(j)
       announce(j)
     }
-  await refresh()
   if (power) {
+    // Report in and collect phone tasks first. Checking every sign-in takes much longer.
+    await pull()
     await powerSync()
     setInterval(() => void powerSync(), 30000)
   }
+  await refresh()
   setInterval(tick, 1000)
-  setInterval(refresh, 60000)
+  // A check starts several containers and new tasks wait for it, so repeat it often only while no agent is ready.
+  setInterval(() => {
+    if (!h.available.length || Date.now() - (h.checkedAt ?? 0) > 290000) void refresh()
+  }, 60000)
 })

@@ -1,7 +1,7 @@
 import { app } from '@azure/functions'
 import { BlobServiceClient } from '@azure/storage-blob'
 import { ManagedIdentityCredential } from '@azure/identity'
-import { initial, meter, record } from './ledger.js'
+import { cutOff, initial, meter, record, silent } from './ledger.js'
 import { timingSafeEqual } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 const env = process.env,
@@ -66,6 +66,7 @@ async function change(s, d, worker = false) {
     s.deadline = d.deadline
     s.busy = !!d.busy
     s.wake = d.wake || 0
+    if (Array.isArray(d.recent)) s.recent = d.recent.slice(0, 5)
     record(s, 'running', now)
     s.queue = s.queue.filter((j) => !d.ack?.includes(j.id))
     if (d.diskChange) s.diskChange = d.diskChange
@@ -76,12 +77,20 @@ async function change(s, d, worker = false) {
     await azure('deallocate')
     s.stopRequested = now
     s.wake = d.wake || 0
+    s.busy = false
     return { accepted: true }
   }
   let status = await azure('instanceView')
   record(s, status, now)
   const budget = meter(s, now)
-  if (d.action === 'timer' && (status !== 'deallocated' || (!s.queue.length && !(s.wake && s.wake<=now)))) return {}
+  if (d.action === 'timer') {
+    if (status === 'running' && silent(s, now)) {
+      await azure('deallocate')
+      s.stopRequested = now
+    }
+    const due = s.queue.length || (s.wake && s.wake <= now) || cutOff(s)
+    if (status !== 'deallocated' || !due) return {}
+  }
   if (['wake', 'timer', 'submit'].includes(d.action)) {
     if (status === 'deallocating' || (s.stopRequested && now - s.stopRequested < 120000))
       return { error: 'Shutting down. Retry in a minute.' }
@@ -108,6 +117,7 @@ async function change(s, d, worker = false) {
       status = 'starting'
       record(s, status, now)
       s.last = 0
+      s.busy = false
     }
   }
   return {
@@ -118,6 +128,7 @@ async function change(s, d, worker = false) {
     deadline: s.deadline,
     busy: s.busy,
     wake: s.wake,
+    recent: s.recent,
   }
 }
 const headers = {
@@ -170,7 +181,7 @@ app.timer('scheduled', {
   useMonitor: false,
   handler: async () => {
     await state(async (s) => {
-      if (((s.wake && s.wake <= Date.now()) || s.queue.length || !s.runs.at(-1)[1]) && Date.now() - (s.last || 0) > 100000)
+      if (Date.now() - (s.last || 0) > 100000)
         await change(s, { action: 'timer' })
     })
   },

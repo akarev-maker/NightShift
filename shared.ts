@@ -2,7 +2,7 @@ export const agents = ['claude', 'codex', 'agy'] as const
 export type Agent = (typeof agents)[number]
 export const names = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity' }
 export const models = {
-  claude: ['sonnet', 'opus', 'haiku'],
+  claude: ['opus', 'sonnet', 'fable', 'haiku'],
   codex: ['default'],
   agy: [
     'gemini-helium-high',
@@ -19,8 +19,7 @@ export function choices(a: Agent, model: string, h: Health): string[] {
   if (a === 'codex') return h.efforts?.[model] || levels.slice(0, 4)
   if (a === 'agy')
     return /^gemini-(helium|4-hydrogen)-/.test(model) ? levels.slice(0, 4) : ['none', ...levels.slice(0, 5)]
-  if (model.includes('haiku')) return []
-  return levels.slice(0, model.includes('sonnet') ? 3 : 5)
+  return /haiku-[34]/.test(model) ? [] : levels.slice(0, 5)
 }
 export type Options = { effort?: Efforts; models: Record<Agent, string>; team: Agent[]; qa: boolean }
 export const defaults: Options = {
@@ -70,8 +69,15 @@ export type Health = {
   remaining?: number
   paused: boolean
 }
+// The agents that can work now, in the order they are asked. One that is almost out goes last, because
+// stopping halfway makes the next agent pay to understand the work again.
 export function route(opts: Options, h: Health, now = Date.now()) {
-  return agents.filter((a) => opts.team.includes(a) && h.available.includes(a) && (h.limits[a] ?? 0) <= now)
+  const low = (a: Agent) =>
+    !!h.windows?.[a]?.some((w) => w.left < (w.label === 'Weekly' ? 3 : 10) && !(w.reset <= now))
+  const ready = agents.filter(
+    (a) => opts.team.includes(a) && h.available.includes(a) && (h.limits[a] ?? 0) <= now,
+  )
+  return [...ready.filter((a) => !low(a)), ...ready.filter(low)]
 }
 
 // "continue" is one piece of work. "continue 5" is five, each in its own fresh chat.

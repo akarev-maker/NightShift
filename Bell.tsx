@@ -32,18 +32,19 @@ export function Bell({
     if (!supported) return help()
     lock(true)
     try {
-      const old = await current()
-      if (on && old) {
-        await post({ action: 'unnotify', endpoint: old.endpoint })
-        await old.unsubscribe()
+      if (on) {
+        const old = await current()
+        if (old) await post({ action: 'unnotify', endpoint: old.endpoint })
+        await old?.unsubscribe()
         set(false)
         return
       }
+      // Safari only allows this question as the direct result of a tap, so nothing may come before it.
       if ((await Notification.requestPermission()) !== 'granted') return help()
       await navigator.serviceWorker.register('/sw.js')
       const { pushManager } = await navigator.serviceWorker.ready
       // A leftover subscription may belong to an older server key.
-      await old?.unsubscribe()
+      await (await current())?.unsubscribe()
       const raw = atob(serverKey.replace(/-/g, '+').replace(/_/g, '/'))
       const subscription = await pushManager.subscribe({
         userVisibleOnly: true,

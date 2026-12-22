@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { describe, breakdown, blocked, clock, type Power } from '../powerView.ts'
+import { describe, breakdown, blocked, clock, looking, type Power } from '../powerView.ts'
 import { CloudPower } from '../power.ts'
 const now = new Date(2026, 11, 21, 21, 42).getTime(),
   minute = 60000
@@ -24,6 +24,7 @@ test('the title always says when the server will sleep', () => {
     /^On until 10:40/,
   )
   assert.equal(describe({ ...p, watching: true }, now, false).title, 'On while you’re here')
+  assert.match(describe({ ...p, watching: true }, now, false).detail, /^Sleeps 2 minutes after you leave/)
   assert.equal(
     describe({ ...p, busy: true, reason: 'Task running' }, now, false).title,
     'On while a task runs',
@@ -59,6 +60,11 @@ test('budget headline covers plenty, low, reached and out of credit', () => {
   assert.match(breakdown(b, Date.parse('2026-12-30T00:00Z')).headline, /rest of the month/)
   assert.equal(breakdown({ ...b, left: 0 }, early).headline, 'Monthly limit reached')
   assert.match(breakdown({ ...b, remaining: 0 }, early).headline, /credits/)
+})
+test('an open page stops counting after ten untouched minutes, or as soon as it is hidden', () => {
+  assert.equal(looking(true, now - 9 * minute, now), true)
+  assert.equal(looking(true, now - 10 * minute, now), false)
+  assert.equal(looking(false, now, now), false)
 })
 test('viewing the dashboard counts as activity only while it keeps reporting in', () => {
   const power = new CloudPower({ url: '', worker: '', owner: '' })

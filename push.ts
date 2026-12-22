@@ -18,6 +18,15 @@ export function announcement(j: Job, jobs: Job[], paused: boolean, finished: num
   if (more && !paused) return
   return { title: finished > 1 ? finished + ' tasks finished' : 'Nightshift finished', body: name }
 }
+// Going to sleep with work that cannot start would look like nothing happened.
+export function stranded(jobs: Job[], reason: string, now = Date.now()) {
+  const n = jobs.filter((j) => ['Queued', 'Waiting'].includes(j.status) && j.due <= now).length
+  if (reason !== 'Worker unavailable' || !n) return
+  return {
+    title: 'Nightshift needs you',
+    body: (n > 1 ? n + ' tasks' : 'A task') + ' can’t start. An agent may need you to sign in again.',
+  }
+}
 export function device(data: any): Device {
   const { endpoint, keys } = data ?? {}
   const text = (s: unknown, max: number) => typeof s === 'string' && s.length > 0 && s.length <= max
