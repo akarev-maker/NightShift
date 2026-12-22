@@ -56,8 +56,15 @@ const proc = spawn(process.execPath, ['server.ts'], {
     ASTRA_DATA: join(root, 'data'),
     ASTRA_REPO: join(root, 'server'),
     // The browser check expects the project to have Playwright installed, so borrow the image's copy.
-    FAKE_EDIT:
-      'mkdir -p node_modules; ln -sfn /usr/local/lib/node_modules/playwright node_modules/playwright; case "$1" in *BREAK*) if [ -f broken ]; then rm broken; echo fixed > fixed.txt; else touch broken; fi;; *) echo done >> log.txt; wc -l < log.txt;; esac',
+    // BREAK fails its first check. WRECK fails twice, which uses up the one automatic repair.
+    FAKE_EDIT: `mkdir -p node_modules; ln -sfn /usr/local/lib/node_modules/playwright node_modules/playwright
+      echo x >> .git/calls; n=$(wc -l < .git/calls); rm -f broken
+      case "$1" in
+        *BREAK*) if [ $n -lt 2 ]; then touch broken; fi; echo repaired > break.txt;;
+        *WRECK*) if [ $n -lt 3 ]; then touch broken; fi; echo repaired > wreck.txt;;
+        *"Task: continue"*) echo piece >> log.txt; echo "Title: Piece $(grep -c piece log.txt)";;
+        *) echo done >> log.txt;;
+      esac`,
   },
   stdio: ['ignore', 'pipe', 'inherit'],
 })
@@ -94,34 +101,43 @@ try {
   headers = { Authorization: 'Bearer ' + readFileSync(join(root, 'data/token'), 'utf8') }
   for (let i = 0; i < 80 && !(await get('/api')).health.available.length; i++) await sleep(250)
   const base = git('origin.git', 'rev-parse', 'revamp')
-  // Queued together, so the second only sees the first task's work if starting points are chosen late.
-  const queued = [await task('First task'), await task('BREAK the build'), await task('Third task')]
-  const [first, broken, third] = [
+  // Queued together, so each only sees earlier work if starting points are chosen late.
+  const queued = [await task('First task'), await task('BREAK the build'), await task('WRECK the build')]
+  await task('continue 2')
+  const [first, repaired, wrecked] = [
     await finished(queued[0]),
     await finished(queued[1]),
     await finished(queued[2]),
   ]
   assert.equal(first.status, 'Complete', first.logs.join('\n'))
-  assert.equal(broken.status, 'Failed')
-  assert.equal(broken.commit, undefined)
-  assert.equal(third.status, 'Complete', third.logs.join('\n'))
-  assert.equal(third.ref, first.commit)
-  assert.equal(git('origin.git', 'rev-parse', 'nightshift'), third.commit)
-  assert.equal(git('origin.git', 'show', 'nightshift:log.txt'), 'start\ndone\ndone')
-  assert.equal(git('origin.git', 'log', '--format=%s', 'revamp..nightshift'), 'Third task\nFirst task')
+  assert.equal(repaired.status, 'Complete', repaired.logs.join('\n'))
+  assert.equal(repaired.ref, first.commit)
+  assert.equal(wrecked.status, 'Failed')
+  assert.equal(wrecked.commit, undefined)
+  const { jobs } = await get('/api')
+  const pieces = jobs.filter((j) => j.series).reverse()
+  ids.push(pieces[1].id)
+  assert.equal(pieces.length, 2)
+  for (const { id } of pieces) assert.equal((await finished(id)).status, 'Complete')
+  assert.equal(git('origin.git', 'show', 'nightshift:log.txt'), 'start\ndone\npiece\npiece')
+  assert.equal(
+    git('origin.git', 'log', '--format=%s', 'revamp..nightshift'),
+    'Piece 2\nPiece 1\nBREAK the build\nFirst task',
+  )
   assert.equal(git('origin.git', 'rev-parse', 'revamp'), base)
   assert.equal((await get('/api')).github.error, '')
-  // Resuming the broken task lets the agent repair it, then merges it with the newer work.
+  // Resuming the failed task sends the agent back in, then merges it with the newer work.
   await fetch(url + '/api', {
     method: 'POST',
     headers: { ...headers, Origin: url, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ action: 'resume', id: queued[1] }),
+    body: JSON.stringify({ action: 'resume', id: queued[2] }),
   })
-  const repaired = await finished(queued[1])
-  assert.equal(repaired.status, 'Complete', repaired.logs.join('\n'))
-  assert.equal(git('origin.git', 'show', 'nightshift:fixed.txt'), 'fixed')
-  assert.equal(git('origin.git', 'show', 'nightshift:log.txt'), 'start\ndone\ndone')
-  console.log('Tasks stack on nightshift, a broken build is held back until repaired, revamp is untouched')
+  await sleep(500)
+  const resumed = await finished(queued[2])
+  assert.equal(resumed.status, 'Complete', resumed.logs.join('\n'))
+  assert.equal(git('origin.git', 'show', 'nightshift:wreck.txt'), 'repaired')
+  assert.equal(git('origin.git', 'show', 'nightshift:log.txt'), 'start\ndone\npiece\npiece')
+  console.log('Pieces stack in order, broken builds are repaired once or held back, revamp is untouched')
 } finally {
   proc.kill()
   await once(proc, 'exit')

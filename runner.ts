@@ -194,69 +194,108 @@ export function quota(e: string) {
   )
 }
 export type Call = (a: Agent, prompt: string) => Promise<string>
-export async function collaborate(j: Job, h: Health, call: Call, log: (s: string) => void) {
-  const brief =
-    'Work on this task in /work. Keep all changes here. Leave .github alone. No push, deployment, billing changes, external messages or publishing. Inspect existing work before continuing. Task: ' +
-    j.prompt
-  let context = j.logs.slice(-8).join('\n').slice(-3000)
-  const block = (a: Agent, e: unknown) => {
-    if (!(e instanceof Error) || !quota(e.message)) return false
-    h.limits[a] = Date.now() + 30 * 60_000
-    log(names[a] + ' reached a limit. Recheck in 30 minutes.')
-    return true
-  }
-  for (const lead of route(j, h)) {
-    if (!route(j, h).includes(lead)) continue
-    j.lead = lead
-    log(names[lead] + ' is leading')
-    try {
-      const helpers = route(j, h).filter((a) => a !== lead)
-      if (helpers.length) {
-        const plan = await call(
-          lead,
-          brief +
-            '\nRecent progress: ' +
-            context +
-            '\nInspect only. Assign a specific short task to each of ' +
-            helpers.join(', ') +
-            '. Return only a JSON object keyed by agent ID with string instructions. You integrate later.',
-        )
-        let tasks: Record<string, string> = {}
-        try {
-          tasks = JSON.parse(plan.slice(plan.indexOf('{'), plan.lastIndexOf('}') + 1)) ?? {}
-        } catch {}
-        for (const a of helpers) {
-          const assignment =
-            typeof tasks[a] === 'string'
-              ? tasks[a]
-              : 'Inspect the project and report actionable findings without edits.'
-          try {
-            context +=
-              '\n' +
-              a +
-              ': ' +
-              (await call(
-                a,
-                brief + '\nYour only assignment: ' + assignment + '\nReport your changes to ' + lead,
-              ))
-          } catch (e) {
-            if (!block(a, e)) throw e
-          }
-        }
+// Every call is a new chat, so these are repeated each time. Keep them short.
+const rules = `You are a Nightshift agent, running unattended in a fresh chat. /work is a private copy of the project.
+- Read AGENTS.md first if there is one, then only the files that it or this task points to.
+- Nightshift saves your work. Do not commit, push, deploy, publish, message anyone or change billing, even if the project's own instructions say to. Leave .github alone.
+- Spend usage carefully. Do not start subagents. Search before opening files, read only the parts of long files you need, and keep command output short.`
+const building = `
+- Run only the tests for what you changed. Nightshift runs the project's wider checks afterwards without using AI and sends back any failure. Another agent may review your changes, so do not arrange a review.
+- If the task is open, such as "continue", take the first unfinished item in the project's next steps and finish one piece of it that works on its own. Leave the rest for the next chat.
+- Before you finish, update the project's progress notes so the next chat can continue from them alone: what works now, what you did not verify and the next step. Edit what is there instead of adding a log.
+- End your final message with a short summary, then one last line that starts with "Title: " and says what changed in under 70 characters.`
+// Reviewing prose is not worth a second chat.
+export function needsReview(patch: Buffer) {
+  const files = [...patch.toString('latin1').matchAll(/^diff --git a\/.+ b\/(.+)$/gm)].map((m) => m[1])
+  return files.some((f) => !/\.(md|txt)"?$/i.test(f))
+}
+export async function collaborate(
+  j: Job,
+  h: Health,
+  call: Call,
+  log: (s: string) => void,
+  diff: () => Promise<Buffer>,
+) {
+  // Tries agents in order. One that hits its limit is skipped, and the next takes over its files.
+  async function relay(prompt: (takeover: boolean) => string, lead: boolean, skip?: Agent) {
+    let takeover = false
+    for (const a of agents) {
+      if (a === skip || !route(j, h).includes(a)) continue
+      const resumed = takeover || (lead && !!j.lead)
+      if (lead) j.lead = a
+      try {
+        return await call(a, prompt(resumed))
+      } catch (e) {
+        if (!(e instanceof Error) || !quota(e.message)) throw e
+        h.limits[a] = Date.now() + 30 * 60_000
+        log(names[a] + ' reached a limit. Recheck in 30 minutes.')
+        takeover = true
       }
-      j.summary = (
-        await call(
-          lead,
-          brief +
-            '\nYou own implementation and verification. Finish the task and summarize the results. Inspect the current diff and reconcile any prior work.\n' +
-            context.slice(-6000),
-        )
-      ).slice(-5000)
-      return true
-    } catch (e) {
-      if (!block(lead, e)) throw e
-      context += '\nPrevious lead stopped. Inspect partial edits in /work before proceeding.'
     }
   }
-  return false
+  function report(text: string) {
+    const title = [...text.matchAll(/^[\s*_#>-]*Title:[\s*_`"]*(.+?)[\s*_`".]*$/gim)].at(-1)
+    if (title) j.title = title[1].slice(0, 100)
+    j.summary = text
+      .replace(/^[\s*_#>-]*Title:.*$/gim, '')
+      .trim()
+      .slice(-5000)
+  }
+  const task = '\n\nTask: ' + j.prompt
+  if (!j.built) {
+    const text = await relay(
+      (takeover) =>
+        rules +
+        building +
+        (takeover
+          ? '\n\nThis task was already started. Inspect the changes in /work before continuing. Recent log:\n' +
+            j.logs.slice(-8).join('\n').slice(-2000)
+          : '') +
+        task,
+      true,
+    )
+    if (text === undefined) return false
+    report(text)
+    j.built = true
+  }
+  if (!j.reviewed) {
+    if (needsReview(await diff())) {
+      log('Reviewing the changes')
+      // A review that breaks should not throw away finished work. Cancellation is handled by the caller.
+      const text = await relay(
+        () =>
+          rules +
+          `
+- Review only. Do not edit files. Another agent made the staged changes in /work for the task below.
+- Start with: git diff --cached --stat astra-base. Then read the parts that matter with: git diff --cached astra-base -- <path>.
+- Look for defects a player or user would hit, missed parts of the task, tests that would pass without the behavior, and broken existing data. Skip style.
+- If nothing needs fixing, reply with only: NO FINDINGS. Otherwise list at most five, each with the file, line and how it fails.` +
+          task,
+        false,
+        j.lead,
+      ).catch((e) => {
+        log('Review stopped: ' + String(e).slice(-300))
+        return undefined
+      })
+      if (text === undefined) log('No second agent was available, so this was not reviewed.')
+      else if (/\bNO FINDINGS\b/.test(text)) log('The review found nothing to fix.')
+      else j.findings = 'A reviewer found these possible problems:\n' + text.slice(-5000)
+    }
+    j.reviewed = true
+  }
+  if (j.findings) {
+    const text = await relay(
+      () =>
+        rules +
+        building +
+        '\n- The changes for the task below are already in /work. See them with: git diff astra-base. Fix the confirmed problems listed here and nothing else. Your summary and title should describe the whole change.\n\n' +
+        j.findings +
+        task,
+      true,
+    )
+    if (text === undefined) return false
+    report(text)
+    j.findings = undefined
+  }
+  return true
 }

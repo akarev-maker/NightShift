@@ -6,7 +6,17 @@ import { homedir } from 'node:os'
 import { execFile, execFileSync } from 'node:child_process'
 import { promisify } from 'node:util'
 import { randomUUID } from 'node:crypto'
-import { defaults, type Options, choices, agents, route, names, type Job, type Health } from './shared.ts'
+import {
+  defaults,
+  type Options,
+  choices,
+  agents,
+  route,
+  names,
+  pieces,
+  type Job,
+  type Health,
+} from './shared.ts'
 import { cli, probe, stop, docker, collaborate, changes, volume, image } from './runner.ts'
 import { GitHub } from './github.ts'
 process.umask(0o077)
@@ -64,7 +74,8 @@ head()
 const jobs: Job[] = db
   .prepare("SELECT value FROM state WHERE key LIKE 'job:%' ORDER BY rowid DESC")
   .all()
-  .map((r) => JSON.parse(String(r.value)))
+  .map((r) => JSON.parse(String(r.value)) as Job)
+  .sort((a, b) => b.created - a.created)
 const persist = (j: Job) => save('job:' + j.id, j)
 function log(j: Job, s: string) {
   j.logs.push(s.replace(/(?:sk-|gh[oprsu]_|github_pat_|Bearer )[\w.-]{12,}/gi, '[redacted]').slice(-3000))
@@ -149,7 +160,7 @@ async function powerSync() {
         const opts = item.options || defaults
         if (jobs.filter((j) => ['Queued', 'Waiting', 'Running'].includes(j.status)).length >= 25) break
         try {
-          create({ ...opts, prompt: item.prompt }, item.id)
+          submit({ ...opts, prompt: item.prompt }, item.id)
         } catch {
           // Never silently change model, effort, or mode to run a stale launcher request.
           const j: Job = {
@@ -199,6 +210,22 @@ async function run(j: Job) {
   const step = (s: string) => log(j, s)
   const shell = (script: string, input?: Buffer) =>
     docker(j, signal, step, ['bash', '-ec', script], undefined, input)
+  // Runs on the server and uses no AI. A project can add quick checks as an npm script named nightshift.
+  const verify = async () => {
+    j.shots = []
+    phase(j.qa ? 'Running full QA' : 'Checking the project')
+    await shell(j.qa ? 'npm run qa' : 'npm run nightshift --if-present && npm run build')
+    phase('Checking Chromium and WebKit')
+    const result = await docker(
+      j,
+      signal,
+      step,
+      ['node', '--input-type=module'],
+      undefined,
+      readFileSync('preview.mjs'),
+    )
+    j.shots = ['chromium', 'webkit'].filter((name) => result.includes('Captured ' + name))
+  }
   j.status = 'Running'
   try {
     if (github && !j.initialized) {
@@ -226,66 +253,77 @@ async function run(j: Job) {
     } else await shell('git rev-parse --verify astra-base')
     phase('Installing dependencies')
     await shell('if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; fi')
-    if (!j.check && !j.implemented) {
-      const done = await collaborate(
-        j,
-        h,
-        async (a, p) => {
-          signal.throwIfAborted()
-          phase([names[a], j.models[a], j.effort?.[a]].filter(Boolean).join(' · '))
-          return docker(j, signal, step, cli(a, j.models[a], p, j.effort?.[a]), a)
-        },
-        step,
-      )
-      if (!done) {
-        j.status = 'Waiting'
-        j.due = Math.min(
-          ...j.team.map((a) => h.limits[a] || Date.now() + 1800000).filter((t) => t > Date.now()),
-          Date.now() + 1800000,
-        )
-        step('Waiting for available usage')
-        return
-      }
-      j.implemented = true
-      persist(j)
-    }
-    const patch = github && !j.check ? await changes(j.id) : undefined
-    // With GitHub connected, later tasks build on this one, so it has to build and open first.
-    if (j.check || j.qa || patch?.length) {
-      try {
-        j.shots = []
-        phase(j.qa ? 'Running full QA' : 'Building project')
-        await shell(j.qa ? 'npm run qa' : 'npm run build')
-        phase('Checking Chromium and WebKit')
-        const result = await docker(
+    let patch: Buffer | undefined
+    while (true) {
+      if (!j.check && !j.implemented) {
+        const done = await collaborate(
           j,
-          signal,
+          h,
+          async (a, p) => {
+            signal.throwIfAborted()
+            phase([names[a], j.models[a], j.effort?.[a]].filter(Boolean).join(' · '))
+            return docker(j, signal, step, cli(a, j.models[a], p, j.effort?.[a]), a)
+          },
           step,
-          ['node', '--input-type=module'],
-          undefined,
-          readFileSync('preview.mjs'),
+          () => changes(j.id),
         )
-        j.shots = ['chromium', 'webkit'].filter((name) => result.includes('Captured ' + name))
+        signal.throwIfAborted()
+        if (!done) {
+          j.status = 'Waiting'
+          j.due = Math.min(
+            ...j.team.map((a) => h.limits[a] || Date.now() + 1800000).filter((t) => t > Date.now()),
+            Date.now() + 1800000,
+          )
+          step('Waiting for available usage')
+          return
+        }
+        j.implemented = true
+        persist(j)
+      }
+      patch = j.check ? undefined : await changes(j.id)
+      if (!j.check && !j.qa && !patch?.length) break
+      try {
+        await verify()
+        break
       } catch (e) {
-        // Resuming should send the agents back to fix this, not just repeat the same check.
-        if (!signal.aborted) j.implemented = false
-        throw e
+        if (signal.aborted || j.check) throw e
+        // One automatic repair with only the failure as context. A second failure waits for Resume.
+        j.implemented = false
+        j.findings = 'The project check failed:\n' + String(e).slice(-3000)
+        if (j.repaired) throw e
+        j.repaired = true
+        step('The check failed. Sending the failure back to be fixed.')
       }
     }
     signal.throwIfAborted()
     if (github && patch) {
       phase('Saving to GitHub')
-      j.commit = await github.publish(j.ref, patch, j.prompt)
+      j.commit = await github.publish(
+        j.ref,
+        patch,
+        j.title ? j.title + '\n\n' + (j.summary ?? '') : j.prompt,
+      )
       if (j.commit) h.ref = j.commit
       step(j.commit ? 'Added to ' + github.target.branch : 'No file changes to save')
     }
     j.phase = 'Finished'
     j.status = 'Complete'
     step('Finished · ' + new Date().toISOString())
+    for (const next of jobs)
+      if (j.series && next.series === j.series && next.status === 'Paused' && !next.initialized) {
+        next.status = 'Queued'
+        log(next, 'Continuing after the earlier piece finished.')
+      }
   } catch (e) {
     if (j.status === 'Running') {
       j.status = 'Failed'
       step(String(e))
+      // Later pieces would start without this one and spend usage building it again.
+      for (const next of jobs)
+        if (j.series && next.series === j.series && ['Queued', 'Waiting'].includes(next.status)) {
+          next.status = 'Paused'
+          log(next, 'Paused because an earlier piece failed. Resume that one first.')
+        }
     }
   } finally {
     clearTimeout(timer)
@@ -317,11 +355,28 @@ function tick() {
       (j) =>
         ['Queued', 'Waiting'].includes(j.status) &&
         j.due <= Date.now() &&
-        (j.check || j.implemented || route(j, h).length),
+        (j.check || j.implemented || route(j, h).length) &&
+        // Pieces of one "continue 5" run strictly in order, since each builds on the last.
+        !(
+          j.series &&
+          jobs
+            .slice(jobs.indexOf(j) + 1)
+            .some((o) => o.series === j.series && ['Queued', 'Waiting'].includes(o.status))
+        ),
     )
   if (next) void run(next)
 }
-function create(data: any, id: string = randomUUID()) {
+function submit(data: any, id: string = randomUUID()) {
+  const count = typeof data.prompt === 'string' ? pieces(data.prompt) : 0
+  if (count < 2) return create(data, id)
+  if (jobs.filter((j) => ['Queued', 'Waiting', 'Running'].includes(j.status)).length + count > 25)
+    throw Error('Queue is full')
+  const piece = { ...data, prompt: 'continue' }
+  create(piece, id, id)
+  for (let i = 1; i < count; i++) create(piece, randomUUID(), id)
+  return id
+}
+function create(data: any, id: string = randomUUID(), series?: string) {
   if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id)) throw Error('Invalid task ID')
   const { team, models, prompt } = data
   if (jobs.filter((j) => ['Queued', 'Waiting', 'Running'].includes(j.status)).length >= 25)
@@ -347,6 +402,7 @@ function create(data: any, id: string = randomUUID()) {
   const j: Job = {
     effort,
     id,
+    series,
     team,
     models,
     prompt: prompt.trim(),
@@ -534,7 +590,7 @@ const server = createServer(async (req, res) => {
       save('paused', h.paused)
     } else if (d.action === 'add') {
       head()
-      return send({ id: create(d) })
+      return send({ id: submit(d) })
     } else {
       const j = jobs.find((j) => j.id === d.id)
       if (!j || releasing.has(j.id)) throw Error('Task unavailable')
@@ -566,6 +622,7 @@ const server = createServer(async (req, res) => {
       ) {
         power?.touch()
         j.status = 'Queued'
+        j.repaired = j.interrupted = false
         j.due = Date.now()
         log(j, 'Resuming from retained workspace')
       } else throw Error('Task state changed')
@@ -581,8 +638,16 @@ server.listen(port, '127.0.0.1', async () => {
   for (const j of jobs)
     if (j.status === 'Running') {
       await stop(j.id)
-      j.status = 'Paused'
-      log(j, 'Server restarted. Review partial work before resuming.')
+      // Pick up once by itself, for example after the daily shutdown. Twice means something is wrong.
+      j.status = j.interrupted ? 'Paused' : 'Queued'
+      log(
+        j,
+        j.interrupted
+          ? 'Interrupted again. Review partial work before resuming.'
+          : 'The server restarted. Continuing from the saved files.',
+      )
+      j.interrupted = true
+      persist(j)
     }
   await refresh()
   if (power) {

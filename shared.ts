@@ -45,6 +45,15 @@ export type Job = Options & {
   implemented?: boolean
   summary?: string
   commit?: string
+  title?: string
+  // Progress through the build, review and fix steps, so a pause never repeats finished ones.
+  built?: boolean
+  reviewed?: boolean
+  findings?: string
+  repaired?: boolean
+  interrupted?: boolean
+  // Pieces queued together by one "continue 5".
+  series?: string
 }
 export type Health = {
   efforts?: Record<string, string[]>
@@ -63,4 +72,10 @@ export type Health = {
 }
 export function route(opts: Options, h: Health, now = Date.now()) {
   return agents.filter((a) => opts.team.includes(a) && h.available.includes(a) && (h.limits[a] ?? 0) <= now)
+}
+
+// "continue" is one piece of work. "continue 5" is five, each in its own fresh chat.
+export function pieces(prompt: string) {
+  const m = /^(?:continue|keep going)(?:\s*[x×]?\s*(\d{1,2}))?(?:\s*times)?[\s.!]*$/i.exec(prompt.trim())
+  return m ? Math.min(10, Math.max(1, Number(m[1] ?? 1))) : 0
 }

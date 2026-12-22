@@ -88,12 +88,16 @@ test('protected API, pause, restart and cancel a real Docker job', { timeout: 90
     id = (await post({ ...info, effort: { codex: 'medium' } })).id
     assert.ok(id)
     await close()
-    const db = new DatabaseSync(dir + '/astra.db')
-    db.prepare("UPDATE state SET value=json_set(value,'$.status','Running') WHERE key=?").run('job:' + id)
-    db.close()
-    await open()
-    for (let i = 0; i < 50 && (await get()).jobs[0].status !== 'Paused'; i++) await sleep(100)
-    assert.equal((await get()).jobs[0].status, 'Paused')
+    // The first interruption continues by itself. A second one waits for the owner.
+    for (const expected of ['Queued', 'Paused']) {
+      const db = new DatabaseSync(dir + '/astra.db')
+      db.prepare("UPDATE state SET value=json_set(value,'$.status','Running') WHERE key=?").run('job:' + id)
+      db.close()
+      await open()
+      for (let i = 0; i < 50 && (await get()).jobs[0].status !== expected; i++) await sleep(100)
+      assert.equal((await get()).jobs[0].status, expected)
+      if (expected === 'Queued') await close()
+    }
     assert.equal((await get()).jobs[0].effort.codex, 'medium')
     assert.equal((await get()).health.paused, true)
     await post({ action: 'resume', id })

@@ -1,8 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { agents, defaults, route, type Health, type Job, type Agent } from '../shared.ts'
-import { collaborate, cli } from '../runner.ts'
-function setup() {
+import { agents, defaults, pieces, route, type Health, type Job, type Agent } from '../shared.ts'
+import { collaborate, cli, needsReview } from '../runner.ts'
+const code = Buffer.from('diff --git a/src/a.ts b/src/a.ts\n+1\n')
+function setup(diff = code) {
   const h: Health = {
     worker: true,
     available: [...agents],
@@ -32,35 +33,74 @@ function setup() {
         return fn(a, p)
       },
       (s) => job.logs.push(s),
+      async () => diff,
     )
   return { h, job, calls, run }
 }
-test('all eight combinations preserve lead order', async () => {
+const review = (p: string) => p.includes('Review only')
+test('the first available agent builds and a different one reviews, in every combination', async () => {
   for (let mask = 0; mask < 8; mask++) {
     const { h, job, calls, run } = setup()
     const available = agents.filter((a, i) => mask & (1 << i))
     h.available = [...available].reverse()
-    assert.equal(await run(() => ''), !!available.length)
-    assert.deepEqual(calls, available.length > 1 ? [...available, available[0]] : available)
+    assert.equal(await run((a, p) => (review(p) ? 'NO FINDINGS' : 'done')), !!available.length)
+    assert.deepEqual(calls, available.slice(0, 2))
     assert.equal(job.lead, available[0])
   }
 })
-test('handoff after building retains context and skips exhausted agents', async () => {
-  const { h, calls, run } = setup()
-  let n = 0
+test('a clean review costs no third chat, and findings go back to the builder once', async () => {
+  const { job, calls, run } = setup()
+  let fix = ''
   await run((a, p) => {
-    if (a === 'claude' && n++ === 0) return JSON.stringify({ codex: 'run regression', agy: 'check mobile' })
-    if (a === 'claude') throw Error('usage limit reached')
-    if (a === 'codex' && n === 1) assert.match(p, /run regression/)
-    if (a === 'codex' && n === 2) {
-      assert.match(p, /Previous lead stopped/)
-      throw Error('quota exceeded')
-    }
-    return 'done'
+    if (review(p)) return 'src/a.ts:1 crashes on an empty field'
+    if (p.includes('possible problems')) fix = p
+    return 'Built it.\nTitle: Add rain (night 5)'
   })
-  assert.deepEqual(calls, ['claude', 'codex', 'agy', 'claude', 'codex', 'agy'])
-  assert.deepEqual(route(defaults, h), ['agy'])
+  assert.deepEqual(calls, ['claude', 'codex', 'claude'])
+  assert.match(fix, /crashes on an empty field/)
+  assert.equal(job.findings, undefined)
+  assert.equal(job.title, 'Add rain (night 5)')
+  assert.equal(job.summary, 'Built it.')
+})
+test('documentation and empty changes are not reviewed', async () => {
+  for (const diff of [
+    Buffer.alloc(0),
+    Buffer.from('diff --git a/docs/progress.md b/docs/progress.md\n+1\n'),
+  ]) {
+    const { calls, run } = setup(diff)
+    await run(() => 'done')
+    assert.deepEqual(calls, ['claude'])
+  }
+  assert.ok(needsReview(Buffer.concat([Buffer.from('diff --git a/a.md b/a.md\n'), code])))
+})
+test('a limit while building hands the files to the next agent with the log', async () => {
+  const { h, job, calls, run } = setup()
+  await run((a, p) => {
+    if (a === 'claude') throw Error('usage limit reached')
+    if (a === 'codex') assert.match(p, /already started[^]*reached a limit/)
+    return review(p) ? 'NO FINDINGS' : 'done'
+  })
+  assert.deepEqual(calls, ['claude', 'codex', 'agy'])
+  assert.equal(job.lead, 'codex')
+  assert.deepEqual(route(defaults, h), ['codex', 'agy'])
   assert.deepEqual(route(defaults, h, Date.now() + 3600000), agents)
+})
+test('a pause during the fix resumes at the fix, without building or reviewing again', async () => {
+  const { h, job, calls, run } = setup()
+  h.available = ['claude', 'codex']
+  let limited = true
+  const step = (a: Agent, p: string) => {
+    if (review(p)) return 'src/a.ts:1 is wrong'
+    if (p.includes('possible problems') && limited) throw Error('usage limit')
+    return 'done'
+  }
+  assert.equal(await run(step), false)
+  assert.ok(job.findings)
+  limited = false
+  h.limits = {}
+  calls.length = 0
+  assert.equal(await run(step), true)
+  assert.deepEqual(calls, ['claude'])
 })
 test('exhausted team parks, ordinary errors and cancellation never cascade', async () => {
   const all = setup()
@@ -88,19 +128,41 @@ test('model and prompt stay separate from execution flags', () => {
     assert.ok(cmd.some((o) => o.startsWith('--dangerously-')))
   }
 })
-test('a helper hitting quota leaves the lead in control', async () => {
-  const { job, h, run, calls } = setup()
+test('a reviewer that is limited or broken never loses the finished work', async () => {
+  const limited = setup()
   assert.equal(
-    await run((a) => {
+    await limited.run((a) => {
       if (a === 'codex') throw Error('usage limit')
+      return a === 'agy' ? 'NO FINDINGS' : 'report'
+    }),
+    true,
+  )
+  assert.equal(limited.job.lead, 'claude')
+  assert.ok(limited.h.limits.codex)
+  assert.equal(limited.job.summary, 'report')
+  assert.deepEqual(limited.calls, ['claude', 'codex', 'agy'])
+  const broken = setup()
+  assert.equal(
+    await broken.run((a) => {
+      if (a === 'codex') throw Error('login expired')
       return 'report'
     }),
     true,
   )
-  assert.equal(job.lead, 'claude')
-  assert.ok(h.limits.codex)
-  assert.equal(job.summary, 'report')
-  assert.deepEqual(calls, ['claude', 'codex', 'agy', 'claude'])
+  assert.deepEqual(broken.calls, ['claude', 'codex'])
+})
+test('continue counts pieces and ordinary prompts are left alone', () => {
+  for (const [text, n] of [
+    ['continue', 1],
+    ['Continue.', 1],
+    ['continue 5', 5],
+    ['continue x3', 3],
+    ['Keep going 2 times', 2],
+    ['continue 99', 10],
+    ['continue the relay station', 0],
+    ['fix night 5', 0],
+  ] as const)
+    assert.equal(pieces(text), n, text)
 })
 test('disabled agents cannot be assigned work, including fallback', async () => {
   const { job, run, calls } = setup()

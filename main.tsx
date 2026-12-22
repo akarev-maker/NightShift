@@ -348,7 +348,7 @@ function App() {
                 value={prompt}
                 maxLength={16000}
                 aria-label="Task prompt"
-                placeholder="Describe a task for your agents…"
+                placeholder="Describe a task, or type “continue” to work from the project’s notes…"
                 onChange={(e) => write(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) send()
@@ -420,7 +420,13 @@ function App() {
                     <Mark a={a} />
                     <div>
                       <strong>{names[a]}</strong>
-                      <small>{(ready[0] || config.team[0]) === a ? 'Lead' : 'Support'}</small>
+                      <small>
+                        {(ready[0] || config.team[0]) === a
+                          ? 'Builds'
+                          : ready[1] === a
+                            ? 'Reviews'
+                            : 'Backup'}
+                      </small>
                     </div>
                     <button
                       className={'badge ' + (ready.includes(a) ? 'good' : '')}
@@ -557,7 +563,7 @@ function App() {
               >
                 <Box />
                 <div>
-                  <strong>{j.prompt}</strong>
+                  <strong>{j.title || j.prompt}</strong>
                   <small>
                     {time(j.due)} · {j.check ? 'Project check' : j.lead ? names[j.lead] : 'Auto routing'}
                   </small>
@@ -637,8 +643,9 @@ function App() {
           {modal === 'Routing' && (
             <>
               <p>
-                The first connected agent with available usage leads. The lead assigns work to enabled
-                teammates and integrates their changes. On a usage limit the next agent inherits the files.
+                The first agent with usage left builds the task. A different one reviews the changes, and
+                the builder only comes back if there is something to fix. If an agent hits its limit, the
+                next one takes over its files. Every step is a new chat to save usage.
               </p>
               {agents.map((a) => (
                 <label key={a}>
@@ -770,6 +777,7 @@ function App() {
               <h3>
                 {job.status} · {job.ref.slice(0, 8)}
               </h3>
+              {job.title && <strong>{job.title}</strong>}
               <p>{job.prompt}</p>
               {job.status === 'Queued' && (
                 <p>
