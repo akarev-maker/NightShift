@@ -159,25 +159,12 @@ async function change(s, d, worker = false) {
   }
 }
 const dashboard = 'https://astra-cloud.example.ts.net'
-// The app calls this from its own address, on the phone or through the Mac's tunnel.
-const allowed = [dashboard, 'http://127.0.0.1:4318']
-const headersFor = (req) => ({
-  'Cache-Control': 'no-store',
-  'X-Content-Type-Options': 'nosniff',
-  Vary: 'Origin',
-  ...(allowed.includes(req.headers.get('origin')) && {
-    'Access-Control-Allow-Origin': req.headers.get('origin'),
-    'Access-Control-Allow-Headers': 'Authorization, Content-Type',
-    'Access-Control-Max-Age': '86400',
-  }),
-})
+const headers = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }
 app.http('power', {
   route: 'power',
   authLevel: 'anonymous',
-  methods: ['POST', 'OPTIONS'],
+  methods: ['POST'],
   handler: async (req, ctx) => {
-    const headers = headersFor(req)
-    if (req.method === 'OPTIONS') return { status: 204, headers }
     const key = req.headers.get('authorization')?.replace(/^Bearer /, '')
     const worker = tokenOK(key, env.VM_KEY)
     if (!worker && !tokenOK(key, env.OWNER_KEY)) return { status: 403, headers }
