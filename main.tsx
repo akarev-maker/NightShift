@@ -1,7 +1,8 @@
 import { Results } from './Results.tsx'
 import { CloudBar, SleepDialog } from './CloudBar.tsx'
 import { Bell, BellHelp } from './Bell.tsx'
-import { looking, type Power } from './powerView.ts'
+import { Asleep, ask, Brand } from './Asleep.tsx'
+import { looking, type Power, type Remote } from './powerView.ts'
 import type { Target } from './github.ts'
 import React, { useEffect, useState, useRef } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -33,6 +34,7 @@ import '@fontsource-variable/inter'
 import './style.css'
 import {
   choices,
+  suited,
   agents,
   names,
   defaults,
@@ -89,7 +91,7 @@ const format = (s: string) =>
     : s
         .replace('gemini-', '')
         .split('-')
-        .map((w) => w[0]?.toUpperCase() + w.slice(1))
+        .map((w) => ({ gpt: 'GPT', xhigh: 'Extra high' })[w] ?? w[0]?.toUpperCase() + w.slice(1))
         .join(' ')
 const time = (n: number) =>
   new Date(n).toLocaleString(undefined, {
@@ -139,7 +141,7 @@ async function api(path = '/api', data?: unknown) {
 type GitHubState = Target & { error: string }
 type State = {
   power?: Power
-  options?: Options | null
+  options: Options
   github?: GitHubState
   phone?: string
   push: string
@@ -197,10 +199,7 @@ function App() {
     [job, inspect] = useState<Job>(),
     [history, archive] = useState(false)
   const [config, edit] = useState<Options>(() => {
-    const opts: Options = JSON.parse(localStorage.options || 'null') || defaults
-    const level = opts.models.agy.match(/^gemini-(?:helium|4-hydrogen)-(low|medium|high|xhigh)$/)?.[1]
-    if (level && !opts.effort?.agy) return { ...opts, effort: { ...opts.effort, agy: level } }
-    return opts
+    return JSON.parse(localStorage.options || 'null') || defaults
   })
   const [prompt, write] = useState(localStorage.draft || ''),
     [date, schedule] = useState(''),
@@ -218,11 +217,11 @@ function App() {
       const next: State = await api()
       set(next)
       disconnected(false)
-      if (next.power) localStorage.launcher = next.power.launcher
       if (!settled.current) {
         settled.current = true
-        if (next.options) edit(next.options)
-        else await api('/api', { ...config, action: 'options' }).catch(() => {})
+        edit(next.options)
+        // What this device needs to wake the server later.
+        if (next.power) localStorage.remote = JSON.stringify(await api('/api', { action: 'pair' }))
       }
     } catch (e) {
       secure(String(e).includes('locked'))
@@ -249,13 +248,34 @@ function App() {
       document.removeEventListener('visibilitychange', back)
     }
   }, [])
+  // While the server cannot be reached, ask the always-on service what it is doing.
+  const [cloud, see] = useState<Remote>()
+  const connected = !!state && !offline
+  useEffect(() => {
+    if (connected || !localStorage.remote) return see(undefined)
+    let live = true,
+      t: ReturnType<typeof setTimeout>
+    const look = async () => {
+      if (!document.hidden)
+        await ask('status').then(
+          (r) => live && see(r),
+          () => {},
+        )
+      if (live) t = setTimeout(look, 8000)
+    }
+    look()
+    return () => {
+      live = false
+      clearTimeout(t)
+    }
+  }, [connected])
   useEffect(() => {
     if (!canvas.current) return
     const paint = () => draw(canvas.current!)
     paint()
     window.addEventListener('resize', paint)
     return () => window.removeEventListener('resize', paint)
-  }, [!!state])
+  }, [connected, !!cloud])
   useEffect(() => {
     localStorage.options = JSON.stringify(config)
   }, [config])
@@ -286,17 +306,10 @@ function App() {
   }, [modal])
   if (locked)
     return <p className="loading">Open Astra.command in your Astra folder to unlock this workspace.</p>
-  if (!state)
-    return offline && localStorage.launcher ? (
-      <div className="loading">
-        <h1>The server is asleep</h1>
-        <p>Start it from the launcher. You can also read recent results or send a task there.</p>
-        <a href={localStorage.launcher}>Open launcher</a>
-        <p>If the server is on, check that Tailscale is connected.</p>
-      </div>
-    ) : (
-      <p className="loading">{offline ? 'Reconnecting to Astra…' : 'Opening Nightshift…'}</p>
-    )
+  // A short gap while the server is on keeps the dashboard as it was.
+  if (cloud && (cloud.online ? offline && !state : offline || !state))
+    return <Asleep cloud={cloud} see={see} prompt={prompt} write={write} />
+  if (!state) return <p className="loading">{offline ? 'Reconnecting to Astra…' : 'Opening Nightshift…'}</p>
   const { jobs, health: h } = state,
     ready = route(config, h),
     list = jobs.filter((j) => history === ['Complete', 'Failed', 'Cancelled'].includes(j.status))
@@ -326,17 +339,13 @@ function App() {
       lock(false)
     }
   }
-  async function pair() {
-    try {
-      const { link } = await api('/api', { action: 'pair' })
-      location.assign(link + '&options=' + encodeURIComponent(JSON.stringify(config)))
-    } catch {
-      report('Pairing failed. Check the cloud connection.')
-    }
-  }
   const send = () => prompt.trim() && change('add', { ...config, prompt, due: Date.parse(date) })
   const update = (a: Agent, v: string) =>
-    tune({ ...config, effort: { ...config.effort, [a]: '' }, models: { ...config.models, [a]: v } })
+    tune({
+      ...config,
+      effort: { ...config.effort, [a]: suited(a, v, config.effort?.[a] || 'high', h) },
+      models: { ...config.models, [a]: v },
+    })
   const family = (m: string) =>
     m.replace(/^(gemini-(?:helium|4-hydrogen))-(?:low|medium|high|xhigh)$/, '$1')
   const builtin = (a: Agent) => a === 'agy' && family(config.models[a]) !== config.models[a]
@@ -362,15 +371,7 @@ function App() {
         <canvas ref={canvas} aria-hidden />
         <div className="wrap">
           <nav>
-            <div className="brand">
-              <svg width="33" height="33" viewBox="0 0 64 64">
-                <path
-                  fill="white"
-                  d="M30 2Q32 28 60 32Q32 35 30 62Q28 35 2 32Q28 28 30 2M51 4Q51 13 60 14Q51 15 51 24Q50 15 42 14Q50 13 51 4"
-                />
-              </svg>
-              Nightshift
-            </div>
+            <Brand />
             <div className="tabs">
               {['Workspace', 'History'].map((s, i) => (
                 <button key={s} className={history === !!i ? 'chosen' : ''} onClick={() => archive(!!i)}>
@@ -442,7 +443,6 @@ function App() {
             busy={busy}
             keep={() => change('keep')}
             stop={() => show('Shut down the server?')}
-            pair={pair}
           />
         ) : (
           offline && <p role="alert">Reconnecting to the server…</p>
@@ -490,8 +490,10 @@ function App() {
                             : a === 'agy' && ['gemini-helium', 'gemini-4-hydrogen'].includes(e.target.value)
                               ? tune({
                                   ...config,
-                                  models: { ...config.models, agy: e.target.value + '-high' },
-                                  effort: { ...config.effort, agy: 'high' },
+                                  models: {
+                                    ...config.models,
+                                    agy: e.target.value + '-' + (config.effort?.agy || 'high'),
+                                  },
                                 })
                               : update(a, e.target.value)
                         }
@@ -517,7 +519,7 @@ function App() {
                     <div className="select effort">
                       <select
                         aria-label={names[a] + ' effort'}
-                        value={config.effort?.[a] || (builtin(a) ? config.models[a].split('-').at(-1) : '')}
+                        value={choices(a, config.models[a], h).length ? config.effort?.[a] || 'high' : ''}
                         disabled={!choices(a, config.models[a], h).length}
                         onChange={(e) =>
                           tune({
@@ -529,10 +531,8 @@ function App() {
                           })
                         }
                       >
-                        {!builtin(a) && (
-                          <option value="">
-                            Effort · {choices(a, config.models[a], h).length ? 'Auto' : 'Fixed'}
-                          </option>
+                        {!choices(a, config.models[a], h).length && (
+                          <option value="">Effort · Fixed</option>
                         )}
                         {choices(a, config.models[a], h).map((level) => (
                           <option value={level} key={level}>

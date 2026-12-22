@@ -3,7 +3,6 @@ import { BlobServiceClient } from '@azure/storage-blob'
 import { ManagedIdentityCredential } from '@azure/identity'
 import { cutOff, initial, meter, record, silent } from './ledger.js'
 import { timingSafeEqual } from 'node:crypto'
-import { readFileSync } from 'node:fs'
 const env = process.env,
   credential = new ManagedIdentityCredential()
 const tokenOK = (supplied, expected) =>
@@ -12,9 +11,26 @@ const tokenOK = (supplied, expected) =>
   /^[a-f0-9]+$/.test(supplied) &&
   timingSafeEqual(Buffer.from(supplied), Buffer.from(expected))
 const delay = (ms) => new Promise((r) => setTimeout(r, ms))
+const container = () =>
+  BlobServiceClient.fromConnectionString(env.AzureWebJobsStorage).getContainerClient('nightshift')
+// The picture an agent took of its work, so the owner can see it without waking the server.
+async function picture({ id, data }) {
+  if (!/^[a-f0-9-]{36}$/.test(id)) return { error: 'Invalid task ID' }
+  const c = container(),
+    b = c.getBlockBlobClient('shot-' + id)
+  if (data === undefined)
+    return (await b.exists()) ? { data: (await b.downloadToBuffer()).toString('base64') } : {}
+  if (String(data).length > 4e6) return { error: 'Picture too large' }
+  await b.uploadData(Buffer.from(String(data), 'base64'))
+  const all = []
+  for await (const x of c.listBlobsFlat({ prefix: 'shot-' })) all.push(x)
+  all.sort((x, y) => y.properties.lastModified - x.properties.lastModified)
+  for (const old of all.slice(8)) await c.deleteBlob(old.name)
+  return { ok: true }
+}
 let ready
 async function state(fn) {
-  const c = BlobServiceClient.fromConnectionString(env.AzureWebJobsStorage).getContainerClient('nightshift')
+  const c = container()
   if (!ready) {
     await c.createIfNotExists()
     ready = true
@@ -101,11 +117,22 @@ async function change(s, d, worker = false) {
         typeof d.prompt !== 'string' ||
         !d.prompt.trim() ||
         d.prompt.length > 16000 ||
-        !/^\w{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(d.id) || !/^[a-f0-9-]+$/.test(d.id) || JSON.stringify(d.options||{}).length>4000
+        !/^\w{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(d.id) ||
+        !/^[a-f0-9-]+$/.test(d.id) ||
+        JSON.stringify(d.options || {}).length > 4000
       )
         return { error: 'Invalid prompt or ID' }
-      const o=d.options
-      if(o && (!Array.isArray(o.team)||!o.team.length||!o.team.every(a=>['claude','codex','agy'].includes(a))||!['claude','codex','agy'].every(a=>typeof o.models?.[a]==='string'&&/^[\w][\w.:/-]{0,95}$/.test(o.models[a]))))return {error:'Pair again to update model settings.'}
+      const o = d.options
+      if (
+        o &&
+        (!Array.isArray(o.team) ||
+          !o.team.length ||
+          !o.team.every((a) => ['claude', 'codex', 'agy'].includes(a)) ||
+          !['claude', 'codex', 'agy'].every(
+            (a) => typeof o.models?.[a] === 'string' && /^[\w][\w.:/-]{0,95}$/.test(o.models[a]),
+          ))
+      )
+        return { error: 'Pair again to update model settings.' }
       if (!s.seen.includes(d.id)) {
         if (s.queue.length >= 10) return { error: 'Launch queue is full' }
         s.queue.push({ id: d.id, prompt: d.prompt, options: d.options })
@@ -131,25 +158,34 @@ async function change(s, d, worker = false) {
     recent: s.recent,
   }
 }
-const headers = {
+const dashboard = 'https://astra-cloud.example.ts.net'
+// The app calls this from its own address, on the phone or through the Mac's tunnel.
+const allowed = [dashboard, 'http://127.0.0.1:4318']
+const headersFor = (req) => ({
   'Cache-Control': 'no-store',
-  'Referrer-Policy': 'no-referrer',
   'X-Content-Type-Options': 'nosniff',
-  'Content-Security-Policy':
-    "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
-}
+  Vary: 'Origin',
+  ...(allowed.includes(req.headers.get('origin')) && {
+    'Access-Control-Allow-Origin': req.headers.get('origin'),
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+    'Access-Control-Max-Age': '86400',
+  }),
+})
 app.http('power', {
   route: 'power',
   authLevel: 'anonymous',
-  methods: ['POST'],
+  methods: ['POST', 'OPTIONS'],
   handler: async (req, ctx) => {
+    const headers = headersFor(req)
+    if (req.method === 'OPTIONS') return { status: 204, headers }
     const key = req.headers.get('authorization')?.replace(/^Bearer /, '')
     const worker = tokenOK(key, env.VM_KEY)
     if (!worker && !tokenOK(key, env.OWNER_KEY)) return { status: 403, headers }
     try {
       const d = await req.json()
-      if (!(worker ? ['sync', 'sleep'] : ['wake', 'status', 'submit']).includes(d.action))
+      if (!(worker ? ['sync', 'sleep', 'shot'] : ['wake', 'status', 'submit', 'shot']).includes(d.action))
         return { status: 403, headers }
+      if (d.action === 'shot') return { jsonBody: await picture(worker ? d : { id: d.id }), headers }
       const data = await state((s) => change(s, d, worker))
       return { jsonBody: data, headers }
     } catch (e) {
@@ -162,27 +198,42 @@ app.http('power', {
     }
   },
 })
-for (const [name, file, type] of [
-  ['home', 'index.html', 'text/html'],
-  ['client', 'client.js', 'application/javascript'],
-]) {
-  app.http(name, {
-    route: name,
-    authLevel: 'anonymous',
-    methods: ['GET'],
-    handler: async () => ({
-      body: readFileSync('src/' + file, 'utf8'),
-      headers: { ...headers, 'Content-Type': type + '; charset=utf-8' },
-    }),
-  })
+// Old bookmarks and notifications lead to the app. A device that has never opened the app cannot
+// show it while the server is asleep, so one that was paired here wakes the server first.
+app.http('home', {
+  route: 'home',
+  authLevel: 'anonymous',
+  methods: ['GET'],
+  handler: async () => ({
+    headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
+    body: `<!doctype html><html lang="en"><meta name="viewport" content="width=device-width">
+<title>Nightshift</title><body style="font:18px system-ui;margin:25vh 24px;text-align:center">
+<p>Nightshift is now one app. Waking it up…</p><p><a href="${dashboard}">Open it now</a></p>
+<script>
+const key = localStorage.nightshiftKey
+const ask = (action) =>
+  fetch('/power', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action }),
+  }).then((r) => r.json(), () => ({}))
+async function go() {
+  if (key) {
+    await ask('wake')
+    while (!(await ask('status')).online) await new Promise((r) => setTimeout(r, 5000))
+  }
+  location.replace('${dashboard}')
 }
+go()
+</script>`,
+  }),
+})
 app.timer('scheduled', {
   schedule: '0 */5 * * * *',
   useMonitor: false,
   handler: async () => {
     await state(async (s) => {
-      if (Date.now() - (s.last || 0) > 100000)
-        await change(s, { action: 'timer' })
+      if (Date.now() - (s.last || 0) > 100000) await change(s, { action: 'timer' })
     })
   },
 })

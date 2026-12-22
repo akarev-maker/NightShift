@@ -1,4 +1,5 @@
-// Opening the app while the server is asleep, one set of settings for every device, and results on the launcher.
+// Opening the app while the server is asleep, one set of settings for every device, and
+// waking the server from the same screen.
 // Uses a real server and browsers. Docker is replaced, so no task runs and nothing uses quota.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -11,32 +12,48 @@ import { join, delimiter } from 'node:path'
 import { once } from 'node:events'
 import { chromium, webkit, expect } from '@playwright/test'
 const shots = process.env.SHOTS
-const reply = {
-  status: 'deallocated',
-  online: false,
-  queued: 0,
-  budget: { hours: 6, spent: 1, target: 7.5, remaining: 90, left: 20, reserved: 5.5 },
-  recent: [
-    { title: 'Draw the crow', status: 'Complete', url: 'https://github.com/o/r/commit/1' },
-    { title: 'Weather sounds <b>', status: 'Failed', url: 'javascript:alert(1)' },
-  ],
-}
+const picture = readFileSync('tests/result.png').toString('base64')
 const check = (name, engine, port) => async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'nightshift-offline-'))
-  const launcher = createServer(async (req, res) => {
-    const file = { '/home': 'index.html', '/client': 'client.js' }[req.url]
-    if (file) {
-      res.setHeader('Content-Type', file.endsWith('js') ? 'text/javascript' : 'text/html; charset=utf-8')
-      res.end(readFileSync('control/src/' + file))
-    } else res.end(JSON.stringify({ queue: [], ...reply }))
+  const url = 'http://127.0.0.1:' + port
+  const cloud = {
+    status: 'deallocated',
+    online: false,
+    queued: 0,
+    budget: { hours: 6, spent: 1, target: 7.5, remaining: 90, left: 60, reserved: 1.9 },
+    recent: [
+      {
+        id: '1',
+        title: 'Draw the crow',
+        status: 'Complete',
+        shot: true,
+        url: 'https://github.com/o/r/commit/1',
+      },
+      { id: '2', title: 'Weather sounds <b>', status: 'Failed' },
+    ],
+  }
+  const asked = []
+  const service = createServer(async (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', url)
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type')
+    let body = ''
+    for await (const chunk of req) body += chunk
+    if (req.method === 'OPTIONS') return res.end()
+    const d = JSON.parse(body)
+    if (d.action === 'sync') return res.end(JSON.stringify({ queue: [], budget: cloud.budget }))
+    assert.equal(req.headers.authorization, 'Bearer owner-key')
+    if (d.action !== 'status') asked.push(d)
+    if (d.action === 'shot') return res.end(JSON.stringify({ data: picture }))
+    if (d.action === 'submit') Object.assign(cloud, { status: 'starting', queued: 1 })
+    res.end(JSON.stringify(cloud))
   }).listen(0, '127.0.0.1')
-  await once(launcher, 'listening')
-  const home = 'http://127.0.0.1:' + launcher.address().port,
-    url = 'http://127.0.0.1:' + port
+  await once(service, 'listening')
+  const home = 'http://127.0.0.1:' + service.address().port
   mkdirSync(join(root, 'bin'))
   writeFileSync(join(root, 'bin/docker'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
-  writeFileSync(join(root, 'power.json'), JSON.stringify({ url: home, worker: 'w', owner: 'o' }))
+  writeFileSync(join(root, 'power.json'), JSON.stringify({ url: home, worker: 'w', owner: 'owner-key' }))
   let proc, silent
+  const open = new Set()
   const wake = async () => {
     proc = spawn(process.execPath, ['server.ts'], {
       env: {
@@ -55,7 +72,7 @@ const check = (name, engine, port) => async (t) => {
     proc.kill('SIGKILL')
     await once(proc, 'exit')
     // A stopped Azure server leaves connections hanging instead of refusing them.
-    silent = listen(() => {}).listen(port, '127.0.0.1')
+    silent = listen((s) => open.add(s.on('error', () => {}))).listen(port, '127.0.0.1')
     await once(silent, 'listening')
   }
   const b = await engine.launch()
@@ -63,7 +80,7 @@ const check = (name, engine, port) => async (t) => {
     await b.close()
     proc.kill('SIGKILL')
     silent?.close()
-    launcher.close()
+    service.close()
     rmSync(root, { recursive: true, force: true })
   })
   await wake()
@@ -76,12 +93,12 @@ const check = (name, engine, port) => async (t) => {
   }
   const phone = await device()
   const saved = phone.waitForResponse((r) => r.request().postData()?.includes('"options"'))
-  await phone.getByLabel('Claude Code model').selectOption('opus')
+  await phone.getByLabel('Claude Code model').selectOption('fable')
   await saved
-  await phone.getByLabel('Claude Code effort').selectOption('max')
+  await phone.getByLabel('Claude Code effort').selectOption('xhigh')
   const mac = await device()
-  await expect(mac.getByLabel('Claude Code model')).toHaveValue('opus')
-  await expect(mac.getByLabel('Claude Code effort')).toHaveValue('max')
+  await expect(mac.getByLabel('Claude Code model')).toHaveValue('fable')
+  await expect(mac.getByLabel('Claude Code effort')).toHaveValue('xhigh')
   await phone.waitForFunction(async () => !!(await caches.match('/')))
   await phone.reload()
   await phone.getByLabel('Claude Code model').waitFor()
@@ -89,24 +106,36 @@ const check = (name, engine, port) => async (t) => {
   await sleep()
   const started = Date.now()
   await phone.reload()
-  await expect(phone.getByRole('heading', { name: 'The server is asleep' })).toBeVisible({
-    timeout: 12000,
-  })
-  assert.ok(Date.now() - started < 11000, 'The answer came after ' + (Date.now() - started) + ' ms')
-  if (shots) await phone.screenshot({ path: join(shots, 'asleep-' + name + '.png') })
-  silent.closeAllConnections?.()
-  const link = await phone.getByRole('link', { name: 'Open launcher' }).getAttribute('href')
-  assert.equal(link, home + '/home')
-  const page = await phone.context().newPage()
-  await page.goto(link + '#key=' + 'a'.repeat(64))
-  await expect(page.getByRole('link', { name: 'Draw the crow' })).toHaveAttribute('href', /commit\/1$/)
-  // Titles come from agents. They are text, and only GitHub links are links.
-  await expect(page.getByText('Weather sounds <b>')).toBeVisible()
-  assert.equal(await page.getByRole('link', { name: 'Weather' }).count(), 0)
-  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390)
-  if (shots) await page.screenshot({ path: join(shots, 'launcher-' + name + '.png'), fullPage: true })
+  await expect(phone.getByRole('heading', { name: 'The server is asleep' })).toBeVisible({ timeout: 12000 })
+  assert.ok(Date.now() - started < 7000, 'The answer came after ' + (Date.now() - started) + ' ms')
+  // Last night's work, with its picture, without starting anything.
+  await phone.getByRole('button', { name: 'Draw the crow' }).click()
+  await expect(phone.getByRole('img', { name: 'Result of Draw the crow' })).toBeVisible()
+  await expect(phone.getByRole('link', { name: 'See the changes on GitHub' })).toHaveAttribute(
+    'href',
+    /commit\/1$/,
+  )
+  await expect(phone.getByText('Weather sounds <b>')).toBeVisible()
+  assert.deepEqual(asked, [{ action: 'shot', id: '1' }])
+  assert.equal(await phone.evaluate(() => document.documentElement.scrollWidth), 390)
+  if (shots) await phone.screenshot({ path: join(shots, 'asleep-' + name + '.png'), fullPage: true })
+  // One tap queues the task and starts the server.
+  await phone.getByLabel('Task prompt').fill('continue 3')
+  await phone.getByRole('button', { name: 'Wake up and run' }).click()
+  await expect(phone.getByRole('heading', { name: 'Waking up' })).toBeVisible()
+  await expect(phone.getByText('1 task is ready')).toBeVisible()
+  await expect(phone.getByLabel('Task prompt')).toHaveValue('')
+  assert.equal(asked[1].prompt, 'continue 3')
+  assert.match(asked[1].id, /^[a-f0-9-]{36}$/)
+  if (shots) await phone.screenshot({ path: join(shots, 'waking-' + name + '.png') })
+  // The dashboard comes back by itself once the server answers.
+  silent.close()
+  for (const s of open) s.destroy()
+  await wake()
+  await expect(phone.getByLabel('Claude Code model')).toBeVisible({ timeout: 15000 })
+  if (shots) await phone.screenshot({ path: join(shots, 'awake-' + name + '.png'), fullPage: true })
 }
-test('asleep, shared settings and launcher results', { concurrency: true, timeout: 60000 }, (t) =>
+test('the app while the server is asleep', { concurrency: true, timeout: 60000 }, (t) =>
   Promise.all([
     t.test('chromium', check('chromium', chromium, 45141)),
     t.test('webkit', check('webkit', webkit, 45142)),

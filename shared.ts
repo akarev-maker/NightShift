@@ -3,27 +3,24 @@ export type Agent = (typeof agents)[number]
 export const names = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity' }
 export const models = {
   claude: ['opus', 'sonnet', 'fable', 'haiku'],
-  codex: ['default'],
-  agy: [
-    'gemini-helium-high',
-    'gemini-helium-medium',
-    'gemini-helium-low',
-    'gemini-helium-xhigh',
-    'gemini-4-hydrogen-high',
-    'gemini-4-hydrogen-medium',
-  ],
+  codex: ['gpt-6.3-astra', 'default'],
+  agy: ['gemini-helium-high', 'gemini-4-hydrogen-high'],
 }
 export type Efforts = Partial<Record<Agent, string>>
-export const levels = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']
+// The owner wants these three. Lower ones give up quality and higher ones rarely add any.
+export const levels = ['medium', 'high', 'xhigh']
 export function choices(a: Agent, model: string, h: Health): string[] {
-  if (a === 'codex') return h.efforts?.[model] || levels.slice(0, 4)
-  if (a === 'agy')
-    return /^gemini-(helium|4-hydrogen)-/.test(model) ? levels.slice(0, 4) : ['none', ...levels.slice(0, 5)]
-  return /haiku-[34]/.test(model) ? [] : levels.slice(0, 5)
+  if (a === 'codex') return levels.filter((l) => h.efforts?.[model]?.includes(l) ?? true)
+  return /haiku-[34]/.test(model) ? [] : levels
+}
+export function suited(a: Agent, model: string, effort: string, h: Health) {
+  const known = choices(a, model, h)
+  return known.includes(effort) ? effort : (known.at(-1) ?? '')
 }
 export type Options = { effort?: Efforts; models: Record<Agent, string>; team: Agent[]; qa: boolean }
 export const defaults: Options = {
-  models: { claude: 'sonnet', codex: 'default', agy: 'gemini-helium-high' },
+  models: { claude: 'opus', codex: 'gpt-6.3-astra', agy: 'gemini-helium-high' },
+  effort: { claude: 'high', codex: 'high', agy: 'high' },
   team: [...agents],
   qa: false,
 }

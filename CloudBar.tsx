@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
-import { ChevronDown, Clock, Moon, Smartphone } from 'lucide-react'
+import { ChevronDown, Clock, Moon } from 'lucide-react'
 import { blocked, breakdown, clock, describe, money, type Power } from './powerView.ts'
 // A window onto the header's night scene. The moon sets as the sleep timer runs out.
-function Porthole({ up, lit }: { up: number; lit: boolean }) {
+export function Porthole({ up, lit }: { up: number; lit: boolean }) {
   const moon = [
     [4, 0, 6],
     [2, 1, 10],
@@ -51,14 +51,12 @@ export function CloudBar({
   busy,
   keep,
   stop,
-  pair,
 }: {
   power: Power
   offline: boolean
   busy: boolean
   keep: () => void
   stop: () => void
-  pair: () => void
 }) {
   // Count down on the server's clock, so a phone with the wrong time still shows the right one.
   const skew = useRef(0)
@@ -88,25 +86,15 @@ export function CloudBar({
           </p>
         </div>
         <div className="nightbuttons">
-          {asleep ? (
-            <a href={p.launcher}>Open launcher</a>
-          ) : (
+          {!asleep && !p.busy && (
             <>
-              {!p.busy && (
-                <>
-                  <button className="stay" disabled={busy || cost?.out} onClick={keep}>
-                    <Clock />
-                    Stay on 1 hour
-                  </button>
-                  <button disabled={busy} onClick={stop}>
-                    <Moon />
-                    Shut down
-                  </button>
-                </>
-              )}
-              <button onClick={pair} title="Pair this browser so it can wake the server later">
-                <Smartphone />
-                Phone launcher
+              <button className="stay" disabled={busy || cost?.out} onClick={keep}>
+                <Clock />
+                Stay on 1 hour
+              </button>
+              <button disabled={busy} onClick={stop}>
+                <Moon />
+                Shut down
               </button>
             </>
           )}
@@ -176,7 +164,7 @@ export function SleepDialog({
         Your files, history and settings are saved.{' '}
         {p.wake > p.now
           ? 'It will wake up for your next task, ' + clock(p.wake, p.now) + '.'
-          : 'Start it again any time from the launcher.'}
+          : 'You can wake it from this app at any time.'}
       </p>
       <div className="actions">
         <button className="primary" disabled={busy || p.busy} onClick={stop}>

@@ -1,6 +1,17 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { agents, choices, defaults, pieces, route, type Health, type Job, type Agent } from '../shared.ts'
+import {
+  agents,
+  choices,
+  defaults,
+  levels,
+  pieces,
+  suited,
+  route,
+  type Health,
+  type Job,
+  type Agent,
+} from '../shared.ts'
 import { claudeStep, collaborate, cli, needsReview, quota } from '../runner.ts'
 const code = Buffer.from('diff --git a/src/a.ts b/src/a.ts\n+1\n')
 function setup(diff = code) {
@@ -253,11 +264,15 @@ test('an agent that is almost out of usage goes last, until its window resets', 
   h.available = ['claude']
   assert.deepEqual(route(defaults, h), ['claude'])
 })
-test('every current Claude model offers all five effort levels', () => {
-  const all = ['low', 'medium', 'high', 'xhigh', 'max']
-  for (const m of ['opus', 'sonnet', 'fable', 'haiku'])
-    assert.deepEqual(choices('claude', m, setup().h), all, m)
-  assert.deepEqual(choices('claude', 'claude-haiku-4-5', setup().h), [])
+test('every agent offers medium, high and extra high, where its model has them', () => {
+  const { h } = setup()
+  for (const m of ['opus', 'sonnet', 'fable', 'haiku']) assert.deepEqual(choices('claude', m, h), levels, m)
+  assert.deepEqual(choices('claude', 'claude-haiku-4-5', h), [])
+  assert.deepEqual(choices('agy', defaults.models.agy, h), levels)
+  h.efforts = { 'gpt-6.3-astra': ['low', 'medium', 'high', 'xhigh', 'max'], small: ['low', 'medium'] }
+  assert.deepEqual(choices('codex', defaults.models.codex, h), ['medium', 'high', 'xhigh'])
+  assert.deepEqual(choices('codex', 'small', h), ['medium'])
+  for (const a of agents) assert.ok(choices(a, defaults.models[a], h).includes(defaults.effort![a]!), a)
 })
 test('Claude steps become a readable log, and the last one is the answer', () => {
   const step = (e: object) => claudeStep(JSON.stringify(e))
@@ -286,4 +301,11 @@ test('Claude steps become a readable log, and the last one is the answer', () =>
   const limit = step({ type: 'result', is_error: true, result: "You've hit your limit · resets 8pm" })
   assert.ok(limit.failed && quota(limit.answer!))
   assert.deepEqual(claudeStep('plain warning'), { log: 'plain warning' })
+})
+test('changing the model keeps the effort if it can, or takes the highest the model has', () => {
+  const { h } = setup()
+  h.efforts = { small: ['low', 'medium'] }
+  assert.equal(suited('claude', 'fable', 'xhigh', h), 'xhigh')
+  assert.equal(suited('codex', 'small', 'high', h), 'medium')
+  assert.equal(suited('claude', 'claude-haiku-4-5', 'high', h), '')
 })

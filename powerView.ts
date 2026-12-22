@@ -9,7 +9,6 @@ export type Power = {
   held: boolean
   watching: boolean
   stopping: boolean
-  launcher: string
   error: string
   budget?: Budget
 }
@@ -32,7 +31,7 @@ export function describe(p: Power, now: number, offline: boolean) {
   if (offline)
     return {
       title: 'Can’t reach the server',
-      detail: 'It’s probably asleep. Start it from the launcher.',
+      detail: 'It may be asleep, or this device may be offline.',
       up: 0,
     }
   if (p.stopping)
@@ -65,6 +64,41 @@ export function describe(p: Power, now: number, offline: boolean) {
     detail:
       'That’s at ' + time + '.' + (p.reason === 'Budget reached' ? '' : ' Tap anywhere to keep it on.'),
     up: Math.min(1, left / (10 * minute)),
+  }
+}
+export type Recent = { id: string; title: string; status: string; url?: string; shot?: boolean }
+// What the always-on service knows about the server.
+export type Remote = {
+  status?: string
+  online: boolean
+  queued: number
+  wake?: number
+  budget: Budget
+  recent?: Recent[]
+}
+export function remoteView({ status, online, wake = 0 }: Remote, now: number) {
+  if (online)
+    return {
+      off: false,
+      title: 'The server is on',
+      detail:
+        'This device can’t reach it. On a phone, check that Tailscale is connected. On the Mac, open Nightshift.command.',
+    }
+  if (status === 'deallocated' || status === 'stopped')
+    return {
+      off: true,
+      title: 'The server is asleep',
+      detail:
+        wake > now
+          ? 'It wakes up for your next task, ' + clock(wake, now) + '.'
+          : 'It costs nothing to run right now.',
+    }
+  if (status === 'deallocating' || status === 'stopping')
+    return { off: false, title: 'Going to sleep', detail: 'You can wake it again in a minute or two.' }
+  return {
+    off: false,
+    title: 'Waking up',
+    detail: 'This takes a minute or two. The dashboard opens by itself, or you can close the app.',
   }
 }
 // Why queued work would not start, when there is something to do about it.

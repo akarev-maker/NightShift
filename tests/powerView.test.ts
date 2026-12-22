@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { describe, breakdown, blocked, clock, looking, type Power } from '../powerView.ts'
+import { describe, breakdown, blocked, clock, looking, remoteView, type Power } from '../powerView.ts'
 import { CloudPower } from '../power.ts'
 const now = new Date(2026, 11, 21, 21, 42).getTime(),
   minute = 60000
@@ -13,7 +13,6 @@ const p: Power = {
   held: false,
   watching: false,
   stopping: false,
-  launcher: '',
   error: '',
 }
 test('the title always says when the server will sleep', () => {
@@ -73,4 +72,19 @@ test('viewing the dashboard counts as activity only while it keeps reporting in'
   power.present()
   assert.ok(power.idle > 0 && power.watching())
   assert.equal(power.watching(Date.now() + 16000), false)
+})
+test('without the server, the app says what it is doing and when it can be woken', () => {
+  const budget = { hours: 1, spent: 1, target: 7.5, reserved: 2, remaining: 90, left: 70 }
+  const view = (status: string, more = {}) =>
+    remoteView({ status, online: false, queued: 0, budget, ...more }, now)
+  assert.deepEqual([view('deallocated').off, view('deallocated').title], [true, 'The server is asleep'])
+  assert.match(view('deallocated', { wake: now + 60 * minute }).detail, /wakes up .*10:42/)
+  // It cannot be started while it is still stopping, and it is already on its way when starting.
+  for (const [status, title] of [
+    ['deallocating', 'Going to sleep'],
+    ['starting', 'Waking up'],
+    ['running', 'Waking up'],
+  ])
+    assert.deepEqual([view(status).off, view(status).title], [false, title])
+  assert.match(view('running', { online: true }).detail, /Tailscale/)
 })

@@ -98,7 +98,7 @@ function output(j: Job, s: string) {
   }, 1000)
 }
 // The models, effort and team last chosen on any dashboard. Phone tasks use them too.
-let chosen = read<Options | null>('options', null)
+let chosen = read<Options>('options', defaults)
 const pushKeys = read<Keys | null>('push-keys', null) ?? newKeys()
 save('push-keys', pushKeys)
 let devices = read<Device[]>('push-devices', []),
@@ -109,7 +109,7 @@ async function tell(list: Device[], note: Note) {
   if (gone.length) setDevices(devices.filter((d) => !gone.includes(d.endpoint)))
 }
 const saved = (j: Job) => (j.commit && github ? github.target.web + '/commit/' + j.commit : undefined)
-// Shown by the launcher, so reading results does not mean paying to wake this server.
+// Shown while this server sleeps, so reading results does not mean paying to wake it.
 const recent = () =>
   jobs
     .filter(
@@ -117,14 +117,20 @@ const recent = () =>
         ['Running', 'Complete', 'Failed'].includes(j.status) || (j.status === 'Paused' && j.initialized),
     )
     .slice(0, 5)
-    .map((j) => ({ title: (j.title || j.prompt).slice(0, 140), status: j.status, url: saved(j) }))
+    .map((j) => ({
+      id: j.id,
+      title: (j.title || j.prompt).slice(0, 140),
+      status: j.status,
+      url: saved(j),
+      shot: j.shots?.includes('result'),
+    }))
 function announce(j: Job) {
   if (j.status === 'Complete') finished++
   const text = announcement(j, jobs, h.paused, finished)
   if (!text) return
   if (j.status === 'Complete') finished = 0
   // The server sleeps soon after this, so the link has to work without it.
-  void tell(devices, { ...text, url: saved(j) ?? (power ? power.config.url + '/home' : '/') })
+  void tell(devices, { ...text, url: saved(j) ?? '/' })
 }
 let active: Job | undefined,
   controller: AbortController | undefined,
@@ -154,7 +160,6 @@ function policy() {
     stopping: power.stopping,
     error: power.error,
     budget: power.budget,
-    launcher: power.config.url + '/home',
     now: Date.now(),
   }
 }
@@ -168,7 +173,7 @@ async function shutdown(automatic = false) {
     const result = await power.request({ action: 'sleep', wake: state.wake })
     if (!result.accepted) throw Error('A phone task is awaiting delivery. Try again after it arrives.')
     const note = automatic && stranded(jobs, state.reason)
-    if (note) void tell(devices, { ...note, url: power.config.url + '/home' })
+    if (note) void tell(devices, { ...note, url: '/' })
     // Azure normally ends this process within a minute or two. If it never does, become usable
     // again so the idle timer can retry instead of leaving a paid server stuck.
     setTimeout(() => {
@@ -204,10 +209,9 @@ async function powerSync() {
     power.error = ''
     for (const item of result.queue) {
       if (!jobs.some((j) => j.id === item.id)) {
-        const opts = chosen ?? item.options ?? defaults
         if (jobs.filter((j) => ['Queued', 'Waiting', 'Running'].includes(j.status)).length >= 25) break
         try {
-          submit({ ...opts, prompt: item.prompt }, item.id)
+          submit({ ...chosen, prompt: item.prompt }, item.id)
         } catch (e) {
           // Never silently change model, effort or mode to make a request fit.
           const j: Job = {
@@ -245,6 +249,25 @@ async function refresh() {
   } finally {
     refreshing = false
   }
+}
+async function capture(id: string, name: string) {
+  const { stdout } = await promisify(execFile)(
+    'docker',
+    [
+      'run',
+      '--rm',
+      '--network=none',
+      '--cap-drop=ALL',
+      '-v',
+      volume(id) + ':/work:ro',
+      image,
+      'cat',
+      name === 'result' ? '.git/nightshift.png' : '.git/astra-' + name + '.png',
+    ],
+    { timeout: 15000, encoding: 'buffer', maxBuffer: 6000000 },
+  )
+  if (stdout.readUInt32BE(0) !== 0x89504e47) throw Error('Invalid capture')
+  return stdout
 }
 // Later pieces would start without this one and spend usage building it again.
 function holdSeries(j: Job, reason: string) {
@@ -288,7 +311,8 @@ async function run(j: Job) {
       undefined,
       readFileSync('preview.mjs'),
     )
-    j.shots = ['chromium', 'webkit'].filter((name) => result.includes('Captured ' + name))
+    const own = await shell('test ! -s .git/nightshift.png || echo Captured result')
+    j.shots = ['result', 'chromium', 'webkit'].filter((name) => (own + result).includes('Captured ' + name))
   }
   j.status = 'Running'
   try {
@@ -374,6 +398,11 @@ async function run(j: Job) {
       )
       if (j.commit) h.ref = j.commit
       step(j.commit ? 'Added to ' + github.target.branch : 'No file changes to save')
+    }
+    if (power && j.shots?.includes('result')) {
+      await capture(j.id, 'result')
+        .then((shot) => power!.request({ action: 'shot', id: j.id, data: shot.toString('base64') }))
+        .catch((e) => step('Picture not kept for when the server sleeps: ' + e.message.slice(0, 200)))
     }
     await tidy()
     j.phase = 'Finished'
@@ -505,7 +534,9 @@ const server = createServer(async (req, res) => {
   res.setHeader('X-Content-Type-Options', 'nosniff')
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'self'; img-src 'self' blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+    "default-src 'self'; connect-src 'self' " +
+      (power ? new URL(power.config.url).origin : '') +
+      "; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
   )
   // Phones load the dashboard over mobile data.
   const reply = (body: string | Buffer) => {
@@ -567,26 +598,11 @@ const server = createServer(async (req, res) => {
         if (!j || releasing.has(j.id)) throw Error('Task unavailable')
         if (
           action &&
-          ['chromium', 'webkit'].includes(action) &&
+          ['result', 'chromium', 'webkit'].includes(action) &&
           j.initialized &&
           j.shots?.includes(action)
         ) {
-          const { stdout } = await promisify(execFile)(
-            'docker',
-            [
-              'run',
-              '--rm',
-              '--network=none',
-              '--cap-drop=ALL',
-              '-v',
-              volume(id) + ':/work:ro',
-              image,
-              'cat',
-              '.git/astra-' + action + '.png',
-            ],
-            { timeout: 15000, encoding: 'buffer', maxBuffer: 6000000 },
-          )
-          if (stdout.readUInt32BE(0) !== 0x89504e47) throw Error('Invalid capture')
+          const stdout = await capture(id, action)
           res.setHeader('Content-Type', 'image/png')
           res.end(stdout)
           return
@@ -645,9 +661,8 @@ const server = createServer(async (req, res) => {
       if (body.length > 50000) throw Error('Request too large')
     }
     const d = JSON.parse(body)
-    if (power && d.action === 'pair')
-      return send({ link: power.config.url + '/home#key=' + power.config.owner })
-    if (power?.stopping) throw Error('Shutdown in progress. Use the launcher after shutdown.')
+    if (power && d.action === 'pair') return send({ url: power.config.url, key: power.config.owner })
+    if (power?.stopping) throw Error('The server is going to sleep. Try again in a minute.')
     if (budgetSpent() && ['keep', 'resume', 'add'].includes(d.action))
       throw Error('Estimated monthly budget reached. New starts are paused.')
     if (power && d.action === 'keep') {

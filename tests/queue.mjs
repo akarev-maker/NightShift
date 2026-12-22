@@ -1,4 +1,4 @@
-// Phone delivery and restarts, with a real server and a local stand-in for the Azure launcher.
+// Phone delivery and restarts, with a real server and a local stand-in for the Azure service.
 // Docker is replaced by a command that always fails, so no task ever starts and nothing uses quota.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -20,7 +20,7 @@ const settings = {
 }
 async function setup(t, queue = [], docker = 'exit 1', env = {}) {
   const root = mkdtempSync(join(tmpdir(), 'nightshift-queue-'))
-  const launcher = createServer(async (req, res) => {
+  const service = createServer(async (req, res) => {
     let body = ''
     for await (const chunk of req) body += chunk
     const { ack = [], recent } = JSON.parse(body)
@@ -28,12 +28,12 @@ async function setup(t, queue = [], docker = 'exit 1', env = {}) {
     queue = queue.filter((j) => !ack.includes(j.id))
     res.end(JSON.stringify({ queue, budget: { left: 50, remaining: 50 } }))
   }).listen(0, '127.0.0.1')
-  await once(launcher, 'listening')
+  await once(service, 'listening')
   mkdirSync(join(root, 'bin'))
   writeFileSync(join(root, 'bin/docker'), '#!/bin/sh\n' + docker + '\n', { mode: 0o755 })
   writeFileSync(
     join(root, 'power.json'),
-    JSON.stringify({ url: 'http://127.0.0.1:' + launcher.address().port, worker: 'w', owner: 'o' }),
+    JSON.stringify({ url: 'http://127.0.0.1:' + service.address().port, worker: 'w', owner: 'o' }),
   )
   let proc
   const server = {
@@ -85,7 +85,7 @@ async function setup(t, queue = [], docker = 'exit 1', env = {}) {
   }
   t.after(async () => {
     await server.close()
-    launcher.close()
+    service.close()
     rmSync(root, { recursive: true, force: true })
   })
   await server.open()
@@ -125,31 +125,27 @@ test('a piece interrupted twice holds the later pieces back', async (t) => {
 })
 test('a phone message is queued even before Codex has reported its effort levels', async (t) => {
   const id = randomUUID()
-  const server = await setup(t, [
-    { id, prompt: 'Fix it', options: { ...settings, effort: { codex: 'max' } } },
-  ])
+  const server = await setup(t, [{ id, prompt: 'Fix it' }])
   await until(server.delivered)
   const job = await server.job(id)
   assert.equal(job.status, 'Queued', job.logs.join('\n'))
-  assert.equal(job.effort.codex, 'max')
+  assert.deepEqual([job.models.claude, job.effort.codex], ['opus', 'high'])
 })
 test('a phone message that cannot be queued says why', async (t) => {
   const id = randomUUID()
-  const server = await setup(t, [
-    { id, prompt: 'Fix it', options: { ...settings, effort: { claude: 'odd' } } },
-  ])
+  const server = await setup(t, [{ id, prompt: 'x'.repeat(16001) }])
   await until(server.delivered)
   const job = await server.job(id)
   assert.equal(job.status, 'Failed')
-  assert.match(job.logs.join('\n'), /Unsupported effort for Claude Code/)
+  assert.match(job.logs.join('\n'), /Not queued: Check project and prompt/)
 })
-test('a phone message uses the models last chosen on the dashboard, not the ones from pairing', async (t) => {
+test('a phone message uses the models last chosen on any device', async (t) => {
   const id = randomUUID()
   const server = await setup(t)
   const chosen = {
     team: ['claude'],
-    models: { ...settings.models, claude: 'opus' },
-    effort: { claude: 'max' },
+    models: { ...settings.models, claude: 'fable' },
+    effort: { claude: 'xhigh' },
   }
   assert.ok((await server.post({ ...chosen, team: [], action: 'options' })).error)
   assert.ok((await server.post({ ...chosen, action: 'options' })).ok)
@@ -158,15 +154,15 @@ test('a phone message uses the models last chosen on the dashboard, not the ones
   await server.open()
   await until(server.delivered)
   const job = await server.job(id)
-  assert.deepEqual([job.team, job.models.claude, job.effort], [['claude'], 'opus', { claude: 'max' }])
+  assert.deepEqual([job.team, job.models.claude, job.effort], [['claude'], 'fable', { claude: 'xhigh' }])
   const state = await (await fetch(url + '/api', { headers: server.headers() })).json()
-  assert.equal(state.options.models.claude, 'opus', 'Another device starts with the same settings')
+  assert.equal(state.options.models.claude, 'fable', 'Another device starts with the same settings')
 })
-test('the launcher hears what happened, so results can be read while the server sleeps', async (t) => {
+test('what happened is reported, so results can be read while the server sleeps', async (t) => {
   const server = await setup(t, [], '[ "$1" = image ]')
-  await server.add({ prompt: 'Check the build', check: true })
+  const { id } = await server.add({ prompt: 'Check the build', check: true })
   await until(() => server.recent?.[0]?.status === 'Failed')
-  assert.deepEqual(server.recent, [{ title: 'Check the build', status: 'Failed' }])
+  assert.deepEqual(server.recent, [{ id, title: 'Check the build', status: 'Failed' }])
 })
 test('changes asked for too early are an error, never a file with the wrong contents', async (t) => {
   const server = await setup(t)
@@ -203,7 +199,7 @@ test('a device hears when a task needs the owner, until it unsubscribes or disap
   await until(() => phone.messages.length === 2)
   assert.equal(phone.messages[1].title, 'Nightshift needs you')
   assert.equal(phone.messages[1].body, 'Stopped: Check the build')
-  assert.match(phone.messages[1].url, /\/home$/)
+  assert.equal(phone.messages[1].url, '/')
   // Subscriptions survive a restart, since the server restarts every time it wakes up.
   await server.close()
   await server.open()

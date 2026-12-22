@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react'
 import type { Job } from './shared.ts'
 export function Results({ job, auth }: { job: Job; auth: Record<string, string> }) {
-  const [shot, pick] = useState('chromium')
+  const [picked, pick] = useState('')
+  const shot = picked || job.shots?.[0] || ''
   const [src, load] = useState('')
   const [patch, view] = useState<string>()
   const [loading, setLoading] = useState(false)
@@ -65,7 +66,7 @@ export function Results({ job, auth }: { job: Job; auth: Record<string, string> 
           <div className="shotbar">
             {job.shots.map((n) => (
               <button key={n} aria-pressed={n === shot} onClick={() => pick(n)}>
-                {n === 'chromium' ? 'Chromium' : 'WebKit'}
+                {{ result: 'Result', chromium: 'Chromium', webkit: 'WebKit' }[n]}
               </button>
             ))}
           </div>

@@ -5,6 +5,7 @@ import { spawn, execFileSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, delimiter } from 'node:path'
+import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { pushService } from './pushService.mjs'
@@ -54,17 +55,34 @@ writeFileSync(
   join(root, 'data/github.json'),
   JSON.stringify({ base: 'revamp', branch: 'nightshift', web: 'https://example.test/game' }),
 )
+// Stands in for the always-on Azure service, which keeps pictures for when the server sleeps.
+const pictures = {}
+const service = createServer(async (req, res) => {
+  let body = ''
+  for await (const chunk of req) body += chunk
+  const d = JSON.parse(body)
+  if (d.action === 'shot') pictures[d.id] = Buffer.from(d.data, 'base64')
+  const budget = { hours: 1, spent: 1, target: 7.5, remaining: 90, left: 60, reserved: 1.9 }
+  res.end(JSON.stringify({ queue: [], budget }))
+}).listen(0, '127.0.0.1')
+await once(service, 'listening')
+writeFileSync(
+  join(root, 'data/power.json'),
+  JSON.stringify({ url: 'http://127.0.0.1:' + service.address().port, worker: 'w', owner: 'o' }),
+)
 const proc = spawn(process.execPath, ['server.ts'], {
   env: {
     ...process.env,
     ...phone.env,
     PATH: join(root, 'bin') + delimiter + process.env.PATH,
     PORT: String(port),
+    ASTRA_POWER: '1',
     ASTRA_DATA: join(root, 'data'),
     ASTRA_REPO: join(root, 'server'),
     // The browser check expects the project to have Playwright installed, so borrow the image's copy.
     // BREAK fails its first check. WRECK fails twice, which uses up the one automatic repair.
     FAKE_EDIT: `mkdir -p node_modules; ln -sfn /usr/local/lib/node_modules/playwright node_modules/playwright
+      convert -size 40x20 xc:teal .git/nightshift.png
       echo x >> .git/calls; n=$(wc -l < .git/calls); rm -f broken
       case "$1" in
         *BREAK*) if [ $n -lt 2 ]; then touch broken; fi; echo repaired > break.txt;;
@@ -133,6 +151,10 @@ try {
   ]
   assert.equal(first.status, 'Complete', first.logs.join('\n'))
   assert.equal(repaired.status, 'Complete', repaired.logs.join('\n'))
+  // The picture the agent took is kept, and a copy stays readable while the server sleeps.
+  assert.deepEqual(first.shots, ['result'])
+  assert.ok(pictures[first.id], first.logs.join('\n'))
+  assert.equal(pictures[first.id].readUInt32BE(16), 40, 'Not the picture the agent took')
   assert.equal(repaired.ref, first.commit)
   assert.equal(wrecked.status, 'Failed')
   assert.equal(wrecked.commit, undefined)
@@ -182,6 +204,7 @@ try {
   proc.kill()
   await once(proc, 'exit')
   phone.close()
+  service.close()
   for (const id of ids) execFileSync(real, ['volume', 'rm', '-f', 'astra-work-' + id], { stdio: 'ignore' })
   rmSync(root, { recursive: true, force: true })
 }

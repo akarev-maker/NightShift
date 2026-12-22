@@ -463,21 +463,37 @@ form button {
   max-width: 440px;
   line-height: 1.5;
 }
-.loading h1 {
-  font-size: 26px;
-  margin: 0;
-  max-width: none;
-  text-shadow: none;
+.wake {
+  margin-left: auto;
 }
-.loading a {
-  display: inline-block;
-  margin: 8px 0;
-  padding: 13px 22px;
-  border-radius: 12px;
+.tools .wake:first-child {
   background: #365bea;
   color: white;
+  padding-inline: 17px;
+}
+.tools .wake:first-child svg {
+  width: 19px;
+}
+.result + .result {
+  border-top: 1px solid #e1e5ef;
+}
+.task[aria-expanded='true'] > svg:last-child {
+  transform: rotate(180deg);
+}
+.opened {
+  padding: 0 20px 18px;
+  font-size: 14px;
+}
+.opened img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 10px;
+  margin-bottom: 12px;
+}
+.opened a {
+  color: #304fa9;
   font-weight: 600;
-  text-decoration: none;
 }
 @media (max-width: 900px) {
   article {
@@ -555,7 +571,7 @@ form button {
     padding: 9px;
     gap: 5px;
   }
-  .tools .primary {
+  .tools .primary:not(.wake) {
     width: 41px;
     border-radius: 12px;
   }

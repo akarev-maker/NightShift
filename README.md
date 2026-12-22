@@ -4,21 +4,27 @@ A private, single-owner task queue for Claude Code, Codex and Antigravity. It ru
 
 ## On this Mac
 
-Start Docker Desktop and double-click **Astra.command** in Finder. It starts the local service if necessary and opens the dashboard with a private link. If the tab loses its key, launch it again. Keep the launcher URL, Docker volumes and .data private.
+Start Docker Desktop and double-click **Astra.command** in Finder. It starts the local service if necessary and opens the dashboard with a private link. If the tab loses its key, launch it again. Keep that link, the Docker volumes and .data private.
 
 **Connect.command** walks through fresh agent logins. To repeat just one, run `./login.sh claude`, `./login.sh codex` or `./login.sh agy`. Select personal subscription logins. Turn off paid extra usage and automatic credit purchases in the provider accounts. Astra passes no API keys and has no paid fallback. It cannot enforce provider-side spending settings.
 
 **Phone.command** starts Tailscale in a dedicated Docker container. Sign in promptly using the same personal Tailscale account on the phone. Follow Tailscale's HTTPS enablement link if prompted. Open the HTTPS address printed by Serve on the phone with Tailscale connected, then use Add to Home Screen. The private relay requires the owner's Tailscale login, and the server requires the relay key. No public Funnel or port forward is needed. Rerun Phone.command after restarting Docker. Stop remote access with `docker stop astra-relay astra-link`.
 
-## Phone launcher and shutdown
+## Waking and sleeping
 
-On the private cloud dashboard choose the models, effort and team you want, then open **Phone launcher** and bookmark it in the same browser after pairing. The launcher keeps a bearer key in browser storage. Treat the pairing URL as a secret. Clearing website data requires pairing again. Agents, models, effort and team are stored on the server, so every device and the launcher use what you last chose on any dashboard. The launcher also lists the last five tasks, so you can read results without waking the server. **Nightshift.command** opens the same launcher on the Mac. Use the launcher’s Start button or send a task even when the VM is off. No Terminal or Mac needs to stay open. If unpaired, start the VM from Azure or the Mac and open the dashboard with Tailscale.
+There is one app. On the phone, open the dashboard with Tailscale connected and use Add to Home Screen. On the Mac, double-click **Nightshift.command**, which wakes the server and opens the dashboard through a private tunnel. Keep its window open while you use the dashboard.
 
-The Azure Function uses a managed identity scoped to this VM for reading power state, starting and deallocating. Prompt text and settings wait in private Azure Blob storage until the VM acknowledges the task ID. The launcher accepts up to 10 pending submissions and polls for status while starting. The dashboard keeps its own task history. The server sleeps two minutes after the last task stops, or ten minutes after startup or the last submission if nothing runs. It stays on while the dashboard is open on screen, until the page has gone 10 minutes without a touch, key press or scroll, and sleeps two minutes after you leave. Stay on 1 hour extends the deadline to at least one hour from your tap. Manual shutdown refuses active and immediately due work. Known delayed resets and future jobs are saved as a wake time and checked by a five-minute timer. Pause disables scheduled starts. Reopen the launcher to check status. The independent 7 AM Eastern shutdown can interrupt a job. If it does, the five-minute timer starts the server again and the task continues once. The same timer turns the server off if it has run for 30 minutes without reporting in.
+After the first visit the app keeps a copy of itself on the device. When the server is asleep, that copy shows the latest five results with a picture of each, what the server has cost this month, and a prompt box. **Wake up and run** queues the task and starts the server. The dashboard comes back by itself. A device's first visit needs the server on.
 
-Once opened, the dashboard keeps a copy of itself on the device. If the server is asleep it still opens and links to the launcher. Tasks and settings are not kept in that copy.
+Agents, models, effort and team are stored on the server, so every device uses what you last chose on any of them. The defaults are Claude Opus, GPT 6.3 Astra and Gemini Helium, all on high effort.
 
-Budget estimates use calendar months in UTC, a $100 starting allocation, observed runtime at $0.0752/hour, static IP at $0.005/hour, and a 30 GB disk at $2.40/month before conversion and $1.536/month after. $0.35/month is an allowance for metered services, not guaranteed pricing. Unrelated resources, transfer, delayed state changes, storage transactions and actual provider charges can differ. The $7.50 target pauses new launcher starts and task dispatch when the estimate reaches the target including the monthly reserve. Running jobs may finish. The Azure portal and direct CLI can bypass the launcher. Keep the Azure spending limit on.
+A small Azure Function (`control/`) stays on to do the waking. It uses a managed identity scoped to this VM for reading power state, starting and deallocating. Waiting prompts and the latest eight pictures are kept in private Azure Blob storage. The app gets the Function's address and key from the server and keeps them in browser storage, so anyone who can unlock the app on a device can start the server and queue tasks. Clearing website data removes them until the next visit. The Function answers browsers only from the dashboard's own addresses.
+
+The server sleeps two minutes after the last task stops, or ten minutes after startup or the last submission if nothing runs. It stays on while the dashboard is open on screen, until the page has gone 10 minutes without a touch, key press or scroll, and sleeps two minutes after you leave. **Stay on 1 hour** extends the deadline to at least one hour from your tap. Manual shutdown refuses active and immediately due work. Known delayed resets and future jobs are saved as a wake time and checked by a five-minute timer. Pause disables scheduled starts. The independent 7 AM Eastern shutdown can interrupt a job. If it does, the five-minute timer starts the server again and the task continues once. The same timer turns the server off if it has run for 30 minutes without reporting in.
+
+The server has no public IP address, which saves $3.65 a month. It reaches the internet through Azure's default outbound access, and you reach it through Tailscale. If outbound access ever stops, create a public IP and attach it to the server's network interface in the Azure portal.
+
+Budget estimates use calendar months in UTC, a $100 starting allocation, observed runtime at $0.0752/hour and a 30 GB disk at $1.536/month. $0.35/month is an allowance for metered services, not guaranteed pricing. Unrelated resources, transfer, delayed state changes, storage transactions and actual provider charges can differ. The $7.50 target pauses new starts and task dispatch when the estimate reaches the target including the monthly reserve. Running jobs may finish. The Azure portal and direct CLI can bypass this. Keep the Azure spending limit on.
 
 ## Notifications
 
@@ -26,12 +32,12 @@ Tap **Notify me** above the task queue on each device that should hear from Nigh
 
 - One notification arrives when nothing else is about to run, so **continue 5** sends one, not five. Tasks scheduled for later do not hold it back. Tasks waiting for usage do.
 - A task that fails, or that pauses after two interruptions, sends one straight away. So does going to sleep with work that no signed-in agent can start.
-- Tapping it opens the commit on GitHub, or the launcher if there is no commit, because the server is usually asleep by then.
+- Tapping it opens the commit on GitHub, or the app if there is no commit.
 - Messages contain the task's title. They travel through Apple's or Google's push service, encrypted for your device. The server stores the device addresses and its signing key in its own database, so the Mac and cloud dashboards are turned on separately.
 
 ## Azure worker
 
-Use **Cloud.command** on the Mac to open the running Azure dashboard through a private SSH tunnel. Keep the Terminal window open while browsing. Closing the window leaves Azure running. The phone opens the cloud HTTPS address directly through Tailscale, even with the Mac asleep. Cloud and Mac have separate queues, sign-ins, and project snapshots. Pick one host per task.
+Use **Nightshift.command** on the Mac. Closing its window leaves Azure running. **Cloud.command** does the same for a server that is already on. The phone opens the cloud HTTPS address directly through Tailscale, even with the Mac asleep. Cloud and Mac have separate queues, sign-ins, and project snapshots. Pick one host per task.
 
 - **CloudConnect.command** opens the subscription login flow on Azure. Finish Claude onboarding in the empty usage directory to allow its built-in usage screen to load.
 - **Cloud-start.command** verifies that the selected Azure subscription is Azure for Students with an enabled spending limit and starts astra-server. Use **Azure.command** if the Azure CLI login expires. To remove that CLI login run `docker run --rm -v astra-azure-cli:/root/.azure mcr.microsoft.com/azure-cli:latest az logout`.
@@ -41,7 +47,8 @@ Use **Cloud.command** on the Mac to open the running Azure dashboard through a p
 ## How tasks run
 
 - The project defaults to Mossgate. Override ASTRA_REPO with the absolute path of a trusted Git repository and ASTRA_NAME with its label before starting. Each submission pins HEAD. Uncommitted edits, local saves, and .env files are excluded. Remove tracked secrets before use.
-- Every agent call is a new chat with a short set of rules, so nothing carries over except the project's own files and progress notes.
+- Every agent call is a new chat with a few facts and goals, so nothing carries over except the project's own files and progress notes. How to do the work is left to the agent.
+- If a change shows on screen, the agent opens it in a real browser, looks at its own screenshots and keeps improving it. The reviewer looks too. A project can add an npm script named `look` that opens any part of it quickly, as Mossgate does. The agent saves the picture that best shows the result, and you see it in the app, even while the server sleeps.
 - **continue** takes the next unfinished item from the project's notes and finishes one piece. **continue 5** queues five pieces that run in order. If one fails, the rest pause until it is resumed and finishes.
 - **Check project** installs dependencies with npm ci, builds the project and launches Chromium and WebKit. For Mossgate it clicks Play in each browser and saves screenshots in History. Other repositories get a browser launch check only. It assumes a Playwright project with a package lock. This smoke test uses no model calls. Enable **Run options → Run npm run qa** separately for full project QA.
 - The first signed-in, enabled agent in Claude → Codex → Antigravity order builds. One with under 10% of its 5-hour window or 3% of its week left goes last, so it does not stop halfway. The next one reviews the diff, unless only documentation changed. The builder is called again only if the review found something. Tasks run one at a time. On a limit error the next agent takes over the same workspace. Other build errors stop for inspection, and a failed review is skipped and logged.
@@ -63,7 +70,7 @@ Use **Cloud.command** on the Mac to open the running Azure dashboard through a p
 
 ## Updating the Azure server
 
-Start the server, then run `./deploy/update.sh` to send this folder's code. It keeps the queue and sign-ins and refuses while a task is running. `./deploy/launcher.sh` publishes the phone launcher and works while the server is asleep.
+Start the server, then run `./deploy/update.sh` to send this folder's code. It keeps the queue and sign-ins and refuses while a task is running. `./deploy/control.sh` publishes the Azure Function and works while the server is asleep.
 
 ## Rebuild and verify
 

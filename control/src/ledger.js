@@ -1,3 +1,5 @@
+// The server's paid public address was removed. It reaches out through Azure's shared ones instead.
+const released = Date.parse('2026-12-23T00:00:00Z')
 const first = Date.parse('2026-12-22T00:50:06Z'),
   hour = 3600000
 export function initial() {
@@ -22,7 +24,9 @@ export function meter(s, t) {
         n = Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1)
       const b = Math.min(to, n),
         ssd = Math.max(0, Math.min(b, s.diskChange || b) - a)
-      cost += ((b - a) / hour) * 0.005 + ((b - a) * (1.536 + 0.35) + ssd * (2.4 - 1.536)) / (n - m)
+      cost +=
+        (Math.max(0, Math.min(b, released) - a) / hour) * 0.005 +
+        ((b - a) * (1.536 + 0.35) + ssd * (2.4 - 1.536)) / (n - m)
       a = b
     }
     return cost

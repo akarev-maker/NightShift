@@ -15,7 +15,7 @@ test('budget counts wall time once across month boundaries, deallocation and reb
   assert.equal(meter(s, t + 2 * hour).hours, 3)
   assert.equal(meter(s, t + 200 * hour).left, 0)
   s.diskChange = t - 3 * hour
-  assert.ok(Math.abs(meter(s, t).reserved - (1.536 + 0.35 + 28 * 24 * 0.005)) < 0.0001)
+  assert.ok(Math.abs(meter(s, t).reserved - (1.536 + 0.35)) < 0.0001)
 })
 test('dashboard cost rows add up to the limit and agree with this ledger', () => {
   const s = initial(),

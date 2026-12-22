@@ -241,17 +241,20 @@ export function quota(e: string) {
   )
 }
 export type Call = (a: Agent, prompt: string) => Promise<string>
-// Every call is a new chat, so these are repeated each time. Keep them short.
-const rules = `You are a Nightshift agent, running unattended in a fresh chat. /work is a private copy of the project.
-- Read AGENTS.md first if there is one, then only the files that it or this task points to.
-- Nightshift saves your work. Do not commit, push, deploy, publish, message anyone or change billing, even if the project's own instructions say to. Leave .github alone.
-- Spend usage carefully. Do not start subagents. Search before opening files, read only the parts of long files you need, and keep command output short.`
+// Facts an agent cannot find out by itself, and what the owner cares about. How to work is up to the agent.
+const rules = `You are running unattended in Nightshift, in a new chat. /work is your own copy of the project, with full access and internet. Nobody can answer questions, so decide yourself and say what you chose.
+Nightshift commits /work to the project's review branch when you finish, so do not commit, push, deploy or message anyone. Leave .github and secret files alone, or none of the work can be saved.
+This machine has 2 cores and 8 GB of memory. Run the tests that matter for your change. Nightshift runs the project's own check and the build afterwards.`
+const seeing = `Chromium and WebKit are installed for Playwright. If the project has an npm script named look, that is the quickest way to see it running.`
 const building = `
-- Run only the tests for what you changed. Nightshift runs the project's wider checks afterwards without using AI and sends back any failure. Another agent may review your changes, so do not arrange a review.
-- If the change can be seen on screen, check it the way a user would: open it in Chromium with Playwright, take one screenshot, look at it and fix what is wrong. The browsers are installed.
-- If the task is open, such as "continue", take the first unfinished item in the project's next steps and finish one piece of it that works on its own. Leave the rest for the next chat.
-- Before you finish, update the project's progress notes so the next chat can continue from them alone: what works now, what you did not verify and the next step. Edit what is there instead of adding a log.
-- End your final message with a short summary, then one last line that starts with "Title: " and says what changed in under 70 characters.`
+
+Aim for your best work, not the smallest change that passes. Project notes are context, not limits. If you see a better way, take it.
+
+If any of it shows on screen, look at it. ${seeing} Open real screenshots of the states you changed, at the sizes people use, and click through it like someone who has never seen it. Fix what looks wrong, unclear or unfinished, then look again until you would be proud to show it. Save the one picture that best shows the result as /work/.git/nightshift.png. The owner sees it on their phone.
+
+For an open task such as "continue", take the next item in the project's notes and finish a piece that works on its own. The next chat knows only what is in the repository, so leave the notes true: what works, what you did not verify and what comes next.
+
+End with a short summary for the owner in plain words, then one last line that starts with "Title: " and says what changed in under 70 characters.`
 // Reviewing prose is not worth a second chat.
 export function needsReview(patch: Buffer) {
   const files = [...patch.toString('latin1').matchAll(/^diff --git a\/.+ b\/(.+)$/gm)].map((m) => m[1])
@@ -314,10 +317,12 @@ export async function collaborate(
         () =>
           rules +
           `
-- Review only. Do not edit files. Another agent made the staged changes in /work for the task below.
-- Start with: git diff --cached --stat astra-base. Then read the parts that matter with: git diff --cached astra-base -- <path>.
-- Look for defects a player or user would hit, missed parts of the task, tests that would pass without the behavior, and broken existing data. Skip style.
-- If nothing needs fixing, reply with only: NO FINDINGS. Otherwise list at most five, each with the file, line and how it fails.` +
+
+Review only. Do not edit files. Another agent made the staged changes in /work for the task below. See them with: git diff --cached astra-base
+
+Look for what a user would hit: defects, missed parts of the task, broken existing data, and tests that would pass without the behavior. If any of it shows on screen, run it and look. ${seeing} The builder's own picture is /work/.git/nightshift.png, if there is one. Something ugly, confusing or cut off counts as a defect. Skip code style.
+
+If nothing needs fixing, reply with only: NO FINDINGS. Otherwise list what is worth fixing, each with where it is and how it fails.` +
           task,
         false,
         j.lead,
@@ -336,7 +341,7 @@ export async function collaborate(
       () =>
         rules +
         building +
-        '\n- The changes for the task below are already in /work. See them with: git diff astra-base. Fix the confirmed problems listed here and nothing else. Your summary and title should describe the whole change.\n\n' +
+        '\n\nThe changes for the task below are already in /work. See them with: git diff astra-base. Check each problem listed here and fix the real ones. Your summary and title should describe the whole change, and the picture should show the final result.\n\n' +
         j.findings +
         task,
       true,
