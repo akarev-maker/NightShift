@@ -107,7 +107,9 @@ test('protected API, pause, restart and cancel a real Docker job', { timeout: 90
     await post({ action: 'cancel', id })
     const attached = () =>
       execFileSync('docker', ['ps', '-aq', '--filter', 'volume=astra-work-' + id]).length
-    for (let i = 0; i < 50 && attached(); i++) await sleep(250)
+    // The workspace can be deleted only once the task has fully stopped and cleaned up.
+    for (let i = 0; i < 50 && (await post({ action: 'release', id })).error; i++) await sleep(250)
+    assert.equal((await get()).jobs[0].released, true)
     assert.equal(attached(), 0)
     assert.equal((await get()).jobs[0].status, 'Cancelled')
     assert.equal(execFileSync('docker', ['ps', '-q', '--filter', 'name=astra-' + id]).length, 0)

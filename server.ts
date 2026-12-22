@@ -354,7 +354,7 @@ async function run(j: Job) {
     controller = undefined
     persist(j)
     if (power) {
-      power.touch()
+      power.finished()
       void powerSync()
       void refresh()
     }

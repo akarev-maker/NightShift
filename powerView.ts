@@ -43,7 +43,7 @@ export function describe(p: Power, now: number, offline: boolean) {
   if (p.busy)
     return {
       title: 'On while a task runs',
-      detail: 'Sleeps 10 minutes after the last one finishes.',
+      detail: 'Sleeps 2 minutes after the last one finishes.',
       up: 1,
     }
   const left = Math.max(0, p.deadline - now)

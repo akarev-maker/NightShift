@@ -17,7 +17,7 @@ const settings = {
   team: ['claude', 'codex'],
   models: { claude: 'sonnet', codex: 'default', agy: 'default' },
 }
-async function setup(t, queue = []) {
+async function setup(t, queue = [], docker = 'exit 1') {
   const root = mkdtempSync(join(tmpdir(), 'nightshift-queue-'))
   const launcher = createServer(async (req, res) => {
     let body = ''
@@ -28,7 +28,7 @@ async function setup(t, queue = []) {
   }).listen(0, '127.0.0.1')
   await once(launcher, 'listening')
   mkdirSync(join(root, 'bin'))
-  writeFileSync(join(root, 'bin/docker'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+  writeFileSync(join(root, 'bin/docker'), '#!/bin/sh\n' + docker + '\n', { mode: 0o755 })
   writeFileSync(
     join(root, 'power.json'),
     JSON.stringify({ url: 'http://127.0.0.1:' + launcher.address().port, worker: 'w', owner: 'o' }),
@@ -58,6 +58,7 @@ async function setup(t, queue = []) {
     // Oldest first, which is the order they run in.
     jobs: async () =>
       (await (await fetch(url + '/api', { headers: server.headers() })).json()).jobs.reverse(),
+    power: async () => (await (await fetch(url + '/api', { headers: server.headers() })).json()).power,
     job: async (id) => (await fetch(url + '/job/' + id, { headers: server.headers() })).json(),
     add: async (data) =>
       (
@@ -142,4 +143,14 @@ test('changes asked for too early are an error, never a file with the wrong cont
   const { id } = await server.add({ prompt: 'Fix it' })
   const r = await fetch(url + '/job/' + id + '/patch', { headers: server.headers() })
   assert.equal(r.status, 400)
+})
+test('the server goes to sleep two minutes after its last task stops', async (t) => {
+  // The worker image is found, but nothing can run in it, so the task stops at once.
+  const server = await setup(t, [], '[ "$1" = image ]')
+  const started = await server.power()
+  assert.ok(started.deadline - started.now > 9 * 60000, 'Starting the server allows ten minutes')
+  const { id } = await server.add({ prompt: 'Check', check: true })
+  await until(async () => (await server.job(id)).status === 'Failed')
+  const { deadline, now } = await server.power()
+  assert.ok(deadline - now > 60000 && deadline - now <= 120000, 'Sleeps in ' + (deadline - now) + ' ms')
 })
