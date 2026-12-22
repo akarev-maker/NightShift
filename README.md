@@ -18,6 +18,15 @@ The Azure Function uses a managed identity scoped to this VM for reading power s
 
 Budget estimates use calendar months in UTC, a $100 starting allocation, observed runtime at $0.0752/hour, static IP at $0.005/hour, and a 30 GB disk at $2.40/month before conversion and $1.536/month after. $0.35/month is an allowance for metered services, not guaranteed pricing. Unrelated resources, transfer, delayed state changes, storage transactions and actual provider charges can differ. The $7.50 target pauses new launcher starts and task dispatch when the estimate reaches the target including the monthly reserve. Running jobs may finish. The Azure portal and direct CLI can bypass the launcher. Keep the Azure spending limit on.
 
+## Notifications
+
+Tap **Notify me** above the task queue on each device that should hear from Nightshift. A test notification arrives straight away. On iPhone and iPad this only works after Share → Add to Home Screen, opened from that icon.
+
+- One notification arrives when nothing else is about to run, so **continue 5** sends one, not five. Tasks scheduled for later do not hold it back. Tasks waiting for usage do.
+- A task that fails, or that pauses after two interruptions, sends one straight away.
+- Tapping it opens the commit on GitHub, or the launcher if there is no commit, because the server is usually asleep by then.
+- Messages contain the task's title. They travel through Apple's or Google's push service, encrypted for your device. The server stores the device addresses and its signing key in its own database, so the Mac and cloud dashboards are turned on separately.
+
 ## Azure worker
 
 Use **Cloud.command** on the Mac to open the running Azure dashboard through a private SSH tunnel. Keep the Terminal window open while browsing. Closing the window leaves Azure running. The phone opens the cloud HTTPS address directly through Tailscale, even with the Mac asleep. Cloud and Mac have separate queues, sign-ins, and project snapshots. Pick one host per task.

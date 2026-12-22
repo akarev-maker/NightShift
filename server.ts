@@ -20,6 +20,7 @@ import {
 } from './shared.ts'
 import { cli, probe, stop, docker, collaborate, changes, volume, image } from './runner.ts'
 import { GitHub } from './github.ts'
+import { announcement, device, newKeys, push, type Device, type Keys, type Note } from './push.ts'
 process.umask(0o077)
 const dir = process.env.ASTRA_DATA || '.data'
 mkdirSync(dir, { recursive: true })
@@ -82,6 +83,29 @@ function log(j: Job, s: string) {
   j.logs.push(s.replace(/(?:sk-|gh[oprsu]_|github_pat_|Bearer )[\w.-]{12,}/gi, '[redacted]').slice(-3000))
   j.logs = j.logs.slice(-120)
   persist(j)
+}
+const pushKeys = read<Keys | null>('push-keys', null) ?? newKeys()
+save('push-keys', pushKeys)
+let devices = read<Device[]>('push-devices', []),
+  finished = 0
+const setDevices = (list: Device[]) => save('push-devices', (devices = list))
+async function tell(list: Device[], note: Note) {
+  const gone = await push(list, pushKeys, note)
+  if (gone.length) setDevices(devices.filter((d) => !gone.includes(d.endpoint)))
+}
+function announce(j: Job) {
+  if (j.status === 'Complete') finished++
+  const text = announcement(j, jobs, h.paused, finished)
+  if (!text) return
+  if (j.status === 'Complete') finished = 0
+  // The server sleeps soon after this, so the link has to work without it.
+  const url =
+    j.commit && github
+      ? github.target.web + '/commit/' + j.commit
+      : power
+        ? power.config.url + '/home'
+        : '/'
+  void tell(devices, { ...text, url })
 }
 let active: Job | undefined,
   controller: AbortController | undefined,
@@ -180,6 +204,7 @@ async function powerSync() {
             j,
             'Not queued: ' + (e as Error).message + '. If your settings changed, pair the phone again.',
           )
+          announce(j)
         }
       }
       power.ack.push(item.id)
@@ -353,6 +378,7 @@ async function run(j: Job) {
     active = undefined
     controller = undefined
     persist(j)
+    announce(j)
     if (power) {
       power.finished()
       void powerSync()
@@ -500,6 +526,7 @@ const server = createServer(async (req, res) => {
           power.present()
         return send({
           phone: paired()?.name,
+          push: pushKeys.publicKey,
           power: policy(),
           github: github && { ...github.target, error: githubError },
           health: h,
@@ -610,7 +637,18 @@ const server = createServer(async (req, res) => {
       await refresh()
       return send(h)
     }
-    if (d.action === 'pause') {
+    if (d.action === 'notify') {
+      const added = device(d.subscription)
+      setDevices([...devices.filter((x) => x.endpoint !== added.endpoint), added].slice(-10))
+      if (d.test === true)
+        void tell([added], {
+          title: 'Notifications are on',
+          body: 'You’ll hear from Nightshift when everything is finished.',
+          url: '/',
+        })
+    } else if (d.action === 'unnotify') {
+      setDevices(devices.filter((x) => x.endpoint !== d.endpoint))
+    } else if (d.action === 'pause') {
       power?.touch()
       h.paused = !!d.value
       save('paused', h.paused)
@@ -675,6 +713,7 @@ server.listen(port, '127.0.0.1', async () => {
       if (j.interrupted) holdSeries(j, 'Paused because an earlier piece was interrupted twice.')
       j.interrupted = true
       persist(j)
+      announce(j)
     }
   await refresh()
   if (power) {

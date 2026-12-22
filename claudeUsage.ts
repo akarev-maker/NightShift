@@ -1,9 +1,55 @@
-import { stripVTControlCharacters } from 'node:util'
-
 // Run only the built-in usage command in an empty directory. Never send a coding prompt.
+// Prints what was drawn up to the moment before the screen is closed.
 export const usageCommand = String.raw`mkdir -p /tmp/astra-usage && cd /tmp/astra-usage || exit 1
 export TERM=xterm-256color TZ=UTC
-(sleep 2; printf "/usage\r"; sleep 4; printf "\033"; sleep 0.3; printf "\003\003") | timeout -k 1 9 script -qec "stty cols 140 rows 64; claude" /dev/null`
+(sleep 2; printf "/usage\r"; sleep 4; cp /tmp/usage.raw /tmp/usage.open; printf "\033"; sleep 0.3; printf "\003\003") | timeout -k 1 9 script -qfec "stty cols 140 rows 64; claude" /tmp/usage.raw >/dev/null
+cat /tmp/usage.open`
+
+// The rows a terminal would show. Claude redraws only the characters that changed, so the order
+// in which text was sent says nothing about what is on screen.
+function screen(raw: string, cols = 140, rows = 64) {
+  const blank = () => Array.from({ length: rows }, () => Array<string>(cols).fill(' '))
+  let grid = blank(),
+    x = 0,
+    y = 0,
+    saved = [0, 0]
+  const codes =
+    /\x1b\[([\d;:?<=>]*)[ -/]*([@-~])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[ -/]*([0-~])|([^\x1b])/gu
+  for (const [, args, code, escape, char] of raw.matchAll(codes)) {
+    if (char === '\r') x = 0
+    else if (char === '\b') x = Math.max(0, x - 1)
+    else if (char === '\n') {
+      if (++y === rows) {
+        grid = [...grid.slice(1), ...blank().slice(0, 1)]
+        y--
+      }
+    } else if (char && char >= ' ') {
+      if (x < cols) grid[y][x++] = char
+    } else if (escape === '7') saved = [x, y]
+    else if (escape === '8') [x, y] = saved
+    else if (code && /^\?(1049|47)$/.test(args)) grid = blank()
+    else if (code && !/^[?<=>]/.test(args)) {
+      const [a = 0, b = 0] = args.split(';').map(Number)
+      const n = a || 1
+      if (code === 'H' || code === 'f') [x, y] = [(b || 1) - 1, n - 1]
+      else if (code === 'G') x = n - 1
+      else if (code === 'd') y = n - 1
+      else if (code === 'A') y -= n
+      else if (code === 'B') y += n
+      else if (code === 'C') x += n
+      else if (code === 'D') x -= n
+      else if (code === 'K') grid[y].fill(' ', a ? 0 : x, a === 1 ? x + 1 : cols)
+      else if (code === 'X') grid[y].fill(' ', x, x + n)
+      else if (code === 'J') {
+        grid[y].fill(' ', a ? 0 : x, a === 1 ? x + 1 : cols)
+        grid.forEach((row, i) => (a > 1 || (a ? i < y : i > y)) && row.fill(' '))
+      }
+      x = Math.min(cols - 1, Math.max(0, x))
+      y = Math.min(rows - 1, Math.max(0, y))
+    }
+  }
+  return grid.map((row) => row.join('').trimEnd()).join('\n')
+}
 
 function resetTime(text: string, now: number) {
   const match = text.match(/(?:([A-Z][a-z]{2})(\d{1,2}),)?(\d{1,2})(?::(\d\d))?(am|pm)\(UTC\)/i)
@@ -23,24 +69,22 @@ function resetTime(text: string, now: number) {
   return t.getTime() - now > (month ? 8 : 1) * 86400000 ? 0 : t.getTime()
 }
 export function parseClaudeUsage(raw: string, now = Date.now()) {
-  const s = stripVTControlCharacters(raw).replace(/\s/g, '')
-  const rows = [...s.matchAll(/(?<!\d)(\d{1,3})%used/gi)]
-  let result: { label: string; left: number; reset: number }[] = []
-  for (let i = 1; i < rows.length; i++) {
-    const prev = rows[i - 1],
-      cur = rows[i]
-    const between = s.slice(prev.index, cur.index)
-    if (!/currentweek\(allmodels\)/i.test(between) || Number(prev[1]) > 100 || Number(cur[1]) > 100)
-      continue
-    const session = resetTime(between, now)
-    const weekly = resetTime(
-      s.slice(cur.index, Math.min(rows[i + 1]?.index ?? Infinity, cur.index + 120)),
-      now,
-    )
-    result = [
-      { label: '5 hours', left: 100 - Number(prev[1]), reset: session || result[0]?.reset || 0 },
-      { label: 'Weekly', left: 100 - Number(cur[1]), reset: weekly || result[1]?.reset || 0 },
-    ]
+  // Each window is a heading, a bar with its percentage, and a reset time.
+  const sections = screen(raw).split(/^\s*(?=Current (?:session|week))/m)
+  const read = (label: string, heading: RegExp) => {
+    const text =
+      sections
+        .find((s) => heading.test(s))
+        ?.split('\n')
+        .slice(0, 3)
+        .join('\n') ?? ''
+    const used = Number(text.match(/(?<!\d)(\d{1,3})% used/)?.[1] ?? NaN)
+    return used <= 100 ? [{ label, left: 100 - used, reset: resetTime(text.replace(/\s/g, ''), now) }] : []
   }
-  return result
+  const windows = [
+    ...read('5 hours', /^Current session/),
+    ...read('Weekly', /^Current week \(all models\)/),
+  ]
+  // Half a screen is still loading. Unknown is better than a guess.
+  return windows.length === 2 ? windows : []
 }

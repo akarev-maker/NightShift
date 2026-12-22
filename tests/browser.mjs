@@ -17,6 +17,10 @@ for (const [engine, width, height] of [
     await p.evaluate(() => document.fonts.ready)
     await p.screenshot({ path: '/tmp/dashboard' + width + '.png', fullPage: true })
     await expect.poll(() => p.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
+    // Test browsers cannot receive notifications, so the button has to explain what to do.
+    await btn('Notify me').click()
+    await expect(p.locator('dialog p').first()).toContainText(/notifications/i)
+    await btn('Close').click()
     await btn('Check project').click()
     await btn('Close').click()
     await btn('Auto routing').click()

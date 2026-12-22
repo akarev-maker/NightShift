@@ -7,6 +7,8 @@ import { tmpdir } from 'node:os'
 import { join, delimiter } from 'node:path'
 import { once } from 'node:events'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { pushService } from './pushService.mjs'
+const phone = await pushService()
 const root = mkdtempSync(join(tmpdir(), 'nightshift-e2e-')),
   port = 45133,
   url = 'http://127.0.0.1:' + port
@@ -55,6 +57,7 @@ writeFileSync(
 const proc = spawn(process.execPath, ['server.ts'], {
   env: {
     ...process.env,
+    ...phone.env,
     PATH: join(root, 'bin') + delimiter + process.env.PATH,
     PORT: String(port),
     ASTRA_DATA: join(root, 'data'),
@@ -115,6 +118,11 @@ try {
   headers = { Authorization: 'Bearer ' + readFileSync(join(root, 'data/token'), 'utf8') }
   for (let i = 0; i < 80 && !(await get('/api')).health.available.length; i++) await sleep(250)
   const base = git('origin.git', 'rev-parse', 'revamp')
+  await fetch(url + '/api', {
+    method: 'POST',
+    headers: { ...headers, Origin: url, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'notify', subscription: phone.subscription }),
+  })
   // Queued together, so each only sees earlier work if starting points are chosen late.
   const queued = [await task('First task'), await task('BREAK the build'), await task('WRECK the build')]
   await task('continue 2')
@@ -143,6 +151,19 @@ try {
   )
   assert.equal(git('origin.git', 'rev-parse', 'revamp'), base)
   assert.equal((await get('/api')).github.error, '')
+  // One message for the failure and one when everything is done, not one for every task.
+  for (let i = 0; i < 40 && phone.messages.length < 2; i++) await sleep(250)
+  assert.deepEqual(
+    phone.messages.map((m) => [m.title, m.body]),
+    [
+      ['Nightshift needs you', 'Stopped: WRECK the build'],
+      ['4 tasks finished', 'Piece 2'],
+    ],
+  )
+  assert.equal(
+    phone.messages[1].url,
+    'https://example.test/game/commit/' + git('origin.git', 'rev-parse', 'nightshift'),
+  )
   // Resuming the failed task sends the agent back in, then merges it with the newer work.
   // A power cut can leave Git's lock file behind, which must not block it.
   inside(queued[2], 'touch', '.git/index.lock')
@@ -160,6 +181,7 @@ try {
 } finally {
   proc.kill()
   await once(proc, 'exit')
+  phone.close()
   for (const id of ids) execFileSync(real, ['volume', 'rm', '-f', 'astra-work-' + id], { stdio: 'ignore' })
   rmSync(root, { recursive: true, force: true })
 }

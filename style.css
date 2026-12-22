@@ -76,6 +76,7 @@ nav,
 .brand,
 .tabs,
 .tools,
+.toggles,
 .heading,
 .row,
 footer,
@@ -227,6 +228,17 @@ h2 {
 }
 .quiet svg {
   width: 15px;
+}
+.toggles {
+  gap: 8px;
+}
+.toggles button {
+  white-space: nowrap;
+}
+/* On narrow screens the buttons move below the title together. */
+.heading:has(.toggles) {
+  flex-wrap: wrap;
+  row-gap: 4px;
 }
 .team {
   display: grid;

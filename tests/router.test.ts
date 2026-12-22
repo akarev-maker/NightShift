@@ -172,15 +172,33 @@ test('disabled agents cannot be assigned work, including fallback', async () => 
 })
 
 import { parseClaudeUsage } from '../claudeUsage.ts'
-test('Claude usage separates weekly from session, tolerates redraws and UTC rollover', () => {
+// The usage screen as Claude draws it: styled text placed with cursor moves.
+const usageScreen = (session: string, week: string) =>
+  '\x1b[?1049h\x1b[2J\x1b[H\x1b[1mSettings\x1b[m' +
+  `\x1b[10;3H\x1b[1mCurrent session\x1b[m\r\x1b[B  ████▌\x1b[54G${session}% used` +
+  '\r\x1b[B  Resets 12:10am (UTC) · \x1b[25G2h 40m of 5h' +
+  `\x1b[14;3HCurrent week (all models)\r\x1b[B  ████████\x1b[54G${week}% used` +
+  '\r\x1b[B  Resets Jan 2, 10am (UTC) · day 7 of 7' +
+  '\x1b[18;3HCurrent week (Fable)\r\x1b[B  █\x1b[54G3% used\r\x1b[B  Resets Jan 2, 10am (UTC)'
+test('Claude usage reads the 5 hour and weekly windows, with resets across midnight UTC', () => {
   const now = Date.parse('2026-12-31T23:59:00Z')
-  const sample =
-    'Current session 5% used Resets 12:10am (UTC) Current week (all models) 86%used Resets Jan 2, 10am (UTC)'
-  assert.deepEqual(parseClaudeUsage(sample + ' session 6% used Current week (all models) 87% used', now), [
-    { label: '5 hours', left: 94, reset: Date.parse('2027-01-01T00:10:00Z') },
-    { label: 'Weekly', left: 13, reset: Date.parse('2027-01-02T10:00:00Z') },
+  assert.deepEqual(parseClaudeUsage(usageScreen('5', '86'), now), [
+    { label: '5 hours', left: 95, reset: Date.parse('2027-01-01T00:10:00Z') },
+    { label: 'Weekly', left: 14, reset: Date.parse('2027-01-02T10:00:00Z') },
   ])
   assert.deepEqual(parseClaudeUsage('Signed in, 12% used', now), [])
+  assert.deepEqual(
+    parseClaudeUsage('\x1b[2J\x1b[10;3HCurrent session\x1b[12;3HLoading usage data', now),
+    [],
+  )
+})
+test('Claude usage follows a redraw that only replaces the digits that changed', () => {
+  const left = (raw: string) => parseClaudeUsage(raw).map((w) => w.left)
+  const first = usageScreen('43', '91')
+  assert.deepEqual(left(first + '\x1b[11;54H44'), [56, 9])
+  assert.deepEqual(left(first + '\x1b[11;55H4\x1b[15;55H2'), [56, 8])
+  assert.deepEqual(left(first + '\x1b[11;54H100% used\x1b[K'), [0, 9])
+  assert.deepEqual(left(usageScreen('100', '91') + '\x1b[11;54H0% used\x1b[K'), [100, 9])
 })
 test('effort reaches the correct provider without mixing model and flags', () => {
   assert.deepEqual(cli('codex', 'default', 'task', 'xhigh').slice(-3), [

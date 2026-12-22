@@ -11,13 +11,14 @@ import { once } from 'node:events'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { DatabaseSync } from 'node:sqlite'
+import { pushService } from './pushService.mjs'
 const port = 45135,
   url = 'http://127.0.0.1:' + port
 const settings = {
   team: ['claude', 'codex'],
   models: { claude: 'sonnet', codex: 'default', agy: 'default' },
 }
-async function setup(t, queue = [], docker = 'exit 1') {
+async function setup(t, queue = [], docker = 'exit 1', env = {}) {
   const root = mkdtempSync(join(tmpdir(), 'nightshift-queue-'))
   const launcher = createServer(async (req, res) => {
     let body = ''
@@ -44,6 +45,7 @@ async function setup(t, queue = [], docker = 'exit 1') {
           ASTRA_DATA: root,
           ASTRA_REPO: process.cwd(),
           ASTRA_POWER: '1',
+          ...env,
         },
         stdio: ['ignore', 'pipe', 'inherit'],
       })
@@ -60,12 +62,13 @@ async function setup(t, queue = [], docker = 'exit 1') {
       (await (await fetch(url + '/api', { headers: server.headers() })).json()).jobs.reverse(),
     power: async () => (await (await fetch(url + '/api', { headers: server.headers() })).json()).power,
     job: async (id) => (await fetch(url + '/job/' + id, { headers: server.headers() })).json(),
-    add: async (data) =>
+    add: (data) => server.post({ ...settings, ...data, action: 'add' }),
+    post: async (data) =>
       (
         await fetch(url + '/api', {
           method: 'POST',
           headers: { ...server.headers(), Origin: url, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ...settings, ...data, action: 'add' }),
+          body: JSON.stringify(data),
         })
       ).json(),
     // What the database holds when the power goes while this task runs.
@@ -153,4 +156,43 @@ test('the server goes to sleep two minutes after its last task stops', async (t)
   await until(async () => (await server.job(id)).status === 'Failed')
   const { deadline, now } = await server.power()
   assert.ok(deadline - now > 60000 && deadline - now <= 120000, 'Sleeps in ' + (deadline - now) + ' ms')
+})
+test('a device hears when a task needs the owner, until it unsubscribes or disappears', async (t) => {
+  const phone = await pushService()
+  t.after(phone.close)
+  const server = await setup(t, [], '[ "$1" = image ]', phone.env)
+  const { subscription } = phone
+  assert.ok((await server.post({ action: 'notify', subscription: { endpoint: 'http://x.test' } })).error)
+  const fail = async () => {
+    const { id } = await server.add({ prompt: 'Check the build', check: true })
+    await until(async () => (await server.job(id)).status === 'Failed')
+  }
+  await server.post({ action: 'notify', subscription, test: true })
+  await until(() => phone.messages.length === 1)
+  assert.equal(phone.messages[0].title, 'Notifications are on')
+  // The browser registers again on every visit. That must not send anything twice.
+  await server.post({ action: 'notify', subscription })
+  await fail()
+  await until(() => phone.messages.length === 2)
+  assert.equal(phone.messages[1].title, 'Nightshift needs you')
+  assert.equal(phone.messages[1].body, 'Stopped: Check the build')
+  assert.match(phone.messages[1].url, /\/home$/)
+  // Subscriptions survive a restart, since the server restarts every time it wakes up.
+  await server.close()
+  await server.open()
+  await fail()
+  await until(() => phone.messages.length === 3)
+  phone.gone = true
+  await fail()
+  await until(() => phone.requests === 4)
+  phone.gone = false
+  await sleep(300)
+  await fail()
+  await sleep(500)
+  assert.equal(phone.requests, 4, 'A device that is gone is not tried again')
+  await server.post({ action: 'notify', subscription })
+  await server.post({ action: 'unnotify', endpoint: subscription.endpoint })
+  await fail()
+  await sleep(500)
+  assert.equal(phone.requests, 4)
 })

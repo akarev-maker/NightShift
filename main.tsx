@@ -1,5 +1,6 @@
 import { Results } from './Results.tsx'
 import { CloudBar, SleepDialog } from './CloudBar.tsx'
+import { Bell, BellHelp } from './Bell.tsx'
 import type { Power } from './powerView.ts'
 import type { Target } from './github.ts'
 import React, { useEffect, useState, useRef } from 'react'
@@ -137,6 +138,7 @@ type State = {
   power?: Power
   github?: GitHubState
   phone?: string
+  push: string
   health: Health
   jobs: Job[]
   refreshing: boolean
@@ -526,10 +528,18 @@ function App() {
             {history ? 'Past tasks' : 'Task queue'} <em>{list.length}</em>
           </h2>
           {!history && (
-            <button className="quiet" onClick={() => change('pause', { value: !h.paused })}>
-              {h.paused ? <Play /> : <Pause />}
-              {h.paused ? 'Resume queue' : 'Pause queue'}
-            </button>
+            <div className="toggles">
+              <Bell
+                serverKey={state.push}
+                post={(data) => api('/api', data)}
+                help={() => show('Notifications')}
+                fail={report}
+              />
+              <button className="quiet" onClick={() => change('pause', { value: !h.paused })}>
+                {h.paused ? <Play /> : <Pause />}
+                {h.paused ? 'Resume queue' : 'Pause queue'}
+              </button>
+            </div>
           )}
         </div>
         <section className="queue">
@@ -601,6 +611,7 @@ function App() {
               stop={() => change('shutdown').then(() => show(''))}
             />
           )}
+          {modal === 'Notifications' && <BellHelp />}
           {modal === 'Project' && (
             <>
               <h3>
