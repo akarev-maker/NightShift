@@ -1,0 +1,552 @@
+import { CloudPower, plan } from './power.ts'
+import { createServer } from 'node:http'
+import { DatabaseSync } from 'node:sqlite'
+import { writeFileSync, mkdirSync, readFileSync, existsSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { execFile, execFileSync } from 'node:child_process'
+import { promisify } from 'node:util'
+import { randomUUID } from 'node:crypto'
+import { defaults, type Options, choices, agents, route, names, type Job, type Health } from './shared.ts'
+import { cli, probe, stop, docker, collaborate, volume, image } from './runner.ts'
+process.umask(0o077)
+const dir = process.env.ASTRA_DATA || '.data'
+mkdirSync(dir, { recursive: true })
+const db = new DatabaseSync(dir + '/astra.db')
+db.exec('PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY,value TEXT)')
+function read<T>(k: string, fallback: T): T {
+  const row = db.prepare('SELECT value FROM state WHERE key=?').get(k)
+  return row ? JSON.parse(String(row.value)) : fallback
+}
+function save(k: string, data: unknown) {
+  db.prepare('INSERT OR REPLACE INTO state VALUES(?,?)').run(k, JSON.stringify(data))
+}
+const cwd = process.env.ASTRA_REPO || homedir() + '/Documents/Projects/Fun_Learn'
+const git = (...args: string[]) =>
+  execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+const h: Health = {
+  worker: false,
+  available: [],
+  limits: read('limits', {}),
+  project: process.env.ASTRA_NAME || 'Mossgate',
+  ref: '',
+  branch: '',
+  paused: read('paused', false),
+}
+function head() {
+  try {
+    h.branch = git('branch', '--show-current')
+    h.ref = git('rev-parse', 'HEAD')
+  } catch {
+    h.ref = ''
+  }
+}
+head()
+const jobs: Job[] = db
+  .prepare("SELECT value FROM state WHERE key LIKE 'job:%' ORDER BY rowid DESC")
+  .all()
+  .map((r) => JSON.parse(String(r.value)))
+const persist = (j: Job) => save('job:' + j.id, j)
+function log(j: Job, s: string) {
+  j.logs.push(s.replace(/(?:sk-|ghp_|github_pat_|Bearer )[\w.-]{12,}/gi, '[redacted]').slice(-3000))
+  j.logs = j.logs.slice(-120)
+  persist(j)
+}
+let active: Job | undefined,
+  controller: AbortController | undefined,
+  refreshing = false
+const power =
+  process.env.ASTRA_POWER === '1'
+    ? new CloudPower(JSON.parse(readFileSync(dir + '/power.json', 'utf8')))
+    : undefined
+function budgetSpent() {
+  return !!power?.budget && (power.budget.left <= 0 || power.budget.remaining <= 0)
+}
+function policy() {
+  if (!power) return
+  const decision = plan(
+    jobs,
+    budgetSpent() ? { ...h, paused: true } : h,
+    power.idle,
+    budgetSpent() ? 0 : power.hold,
+    Date.now(),
+    !!active || !!releasing.size,
+  )
+  if (budgetSpent() && !decision.busy) decision.reason = 'Budget reached'
+  return {
+    ...decision,
+    stopping: power.stopping,
+    error: power.error,
+    budget: power.budget,
+    launcher: power.config.url + '/home',
+    now: Date.now(),
+  }
+}
+async function shutdown() {
+  if (!power || power.stopping) throw Error('Cloud power unavailable')
+  const state = policy()!
+  if (state.busy)
+    throw Error('Finish or pause queued work before shutdown. Active jobs must finish or be cancelled.')
+  power.stopping = true
+  try {
+    const result = await power.request({ action: 'sleep', wake: state.wake })
+    if (!result.accepted) throw Error('A phone task is awaiting delivery. Try again after it arrives.')
+  } catch (e) {
+    power.stopping = false
+    power.error = 'Shutdown failed. Retrying in one minute.'
+    power.idle = Date.now() - 9 * 60000
+    throw e
+  }
+}
+async function powerSync() {
+  if (!power || power.checking || power.stopping) return
+  power.checking = true
+  try {
+    const state = policy()!
+    const result = await power.request({
+      action: 'sync',
+      deadline: state.deadline,
+      wake: state.wake,
+      busy: state.busy,
+      ack: power.ack,
+      diskChange: power.config.diskChange,
+    })
+    if (power.stopping) return
+    power.budget = result.budget
+    power.ack = []
+    power.error = ''
+    for (const item of result.queue) {
+      if (!jobs.some((j) => j.id === item.id)) {
+        const opts = item.options || defaults
+        if (jobs.filter((j) => ['Queued', 'Waiting', 'Running'].includes(j.status)).length >= 25) break
+        try {
+          create({ ...opts, prompt: item.prompt }, item.id)
+        } catch {
+          // Never silently change model, effort, or mode to run a stale launcher request.
+          const j: Job = {
+            ...defaults,
+            id: item.id,
+            prompt: item.prompt,
+            ref: h.ref,
+            created: Date.now(),
+            due: Date.now(),
+            logs: [],
+            released: true,
+            status: 'Failed',
+          }
+          jobs.unshift(j)
+          log(j, 'Phone settings or project unavailable. Pair again with current models and resubmit.')
+        }
+      }
+      power.ack.push(item.id)
+    }
+    if (power.ack.length) setTimeout(() => void powerSync(), 500)
+  } catch {
+    power.error = 'Could not sync phone queue or budget. Will retry.'
+  } finally {
+    power.checking = false
+  }
+}
+async function refresh() {
+  if (refreshing || active) return
+  refreshing = true
+  try {
+    head()
+    await probe(h)
+  } finally {
+    refreshing = false
+  }
+}
+async function run(j: Job) {
+  active = j
+  controller = new AbortController()
+  const signal = controller.signal
+  const timer = setTimeout(() => controller?.abort(new Error('Eight-hour run limit reached')), 8 * 3600000)
+  const phase = (name: string) => {
+    j.phase = name
+    log(j, name)
+  }
+  const step = (s: string) => log(j, s)
+  const shell = (script: string, input?: Buffer) =>
+    docker(j, signal, step, ['bash', '-ec', script], undefined, input)
+  j.status = 'Running'
+  phase('Starting isolated workspace · ' + j.ref.slice(0, 8))
+  try {
+    if (!j.initialized) {
+      // A cancelled archive extraction is never reused as a baseline.
+      await promisify(execFile)('docker', ['volume', 'rm', '-f', volume(j.id)])
+      const { stdout } = await promisify(execFile)(
+        'git',
+        ['archive', j.ref, '--', '.', ':(exclude)saves', ':(exclude).env*', ':(exclude)**/.env*'],
+        { cwd, encoding: 'buffer', maxBuffer: 300 * 1024 * 1024, signal },
+      )
+      await shell(
+        'tar xf - && git init -q && git add -f . && git -c user.email=local@astra -c user.name=Astra commit -qm snapshot && git tag astra-base',
+        stdout,
+      )
+      j.initialized = true
+      persist(j)
+    } else await shell('git rev-parse --verify astra-base')
+    phase('Installing dependencies')
+    await shell('if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; fi')
+    if (!j.check && !j.implemented) {
+      const done = await collaborate(
+        j,
+        h,
+        async (a, p) => {
+          signal.throwIfAborted()
+          phase([names[a], j.models[a], j.effort?.[a]].filter(Boolean).join(' · '))
+          return docker(j, signal, step, cli(a, j.models[a], p, j.effort?.[a]), a)
+        },
+        step,
+      )
+      if (!done) {
+        j.status = 'Waiting'
+        j.due = Math.min(
+          ...j.team.map((a) => h.limits[a] || Date.now() + 1800000).filter((t) => t > Date.now()),
+          Date.now() + 1800000,
+        )
+        step('Waiting for available usage')
+        return
+      }
+      j.implemented = true
+      persist(j)
+    }
+    if (j.check || j.qa) {
+      j.shots = []
+      phase(j.qa ? 'Running full QA' : 'Building project')
+      await shell(j.qa ? 'npm run qa' : 'npm run build')
+      phase('Checking Chromium and WebKit')
+      const result = await docker(
+        j,
+        signal,
+        step,
+        ['node', '--input-type=module'],
+        undefined,
+        readFileSync('preview.mjs'),
+      )
+      j.shots = ['chromium', 'webkit'].filter((name) => result.includes('Captured ' + name))
+    }
+    signal.throwIfAborted()
+    j.phase = 'Finished'
+    j.status = 'Complete'
+    step('Finished · ' + new Date().toISOString())
+  } catch (e) {
+    if (j.status === 'Running') {
+      j.status = 'Failed'
+      step(String(e))
+    }
+  } finally {
+    clearTimeout(timer)
+    save('limits', h.limits)
+    active = undefined
+    controller = undefined
+    persist(j)
+    if (power) {
+      power.touch()
+      void powerSync()
+      void refresh()
+    }
+  }
+}
+function tick() {
+  if (power) {
+    if (power.stopping) return
+    const decision = policy()!
+    if (decision.deadline && decision.deadline <= Date.now()) {
+      void shutdown().catch(() => {})
+      return
+    }
+  }
+  if (active || refreshing || h.paused || !h.worker || budgetSpent()) return
+  const next = jobs
+    .slice()
+    .reverse()
+    .find(
+      (j) =>
+        ['Queued', 'Waiting'].includes(j.status) &&
+        j.due <= Date.now() &&
+        (j.check || j.implemented || route(j, h).length),
+    )
+  if (next) void run(next)
+}
+function create(data: any, id: string = randomUUID()) {
+  if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id)) throw Error('Invalid task ID')
+  const { team, models, prompt } = data
+  if (jobs.filter((j) => ['Queued', 'Waiting', 'Running'].includes(j.status)).length >= 25)
+    throw Error('Queue is full')
+  if (
+    !h.ref ||
+    typeof prompt !== 'string' ||
+    !prompt.trim() ||
+    prompt.length > 16000 ||
+    !Array.isArray(team) ||
+    !team.length ||
+    !team.every((a) => agents.includes(a)) ||
+    !agents.every((a) => typeof models?.[a] === 'string' && /^[\w][\w.:/-]{0,95}$/.test(models[a]))
+  )
+    throw Error('Check project, prompt, agents and model IDs')
+  const effort: Options['effort'] = {}
+  for (const a of agents) {
+    const v = data.effort?.[a]
+    if (v === undefined || v === '') continue
+    if (!choices(a, models[a], h).includes(v)) throw Error('Unsupported effort for ' + names[a])
+    effort[a] = v
+  }
+  const j: Job = {
+    effort,
+    id,
+    team,
+    models,
+    prompt: prompt.trim(),
+    qa: data.qa === true,
+    ref: h.ref,
+    check: data.check === true,
+    created: Date.now(),
+    due: Number.isFinite(data.due) ? data.due : Date.now(),
+    logs: [],
+    status: 'Queued',
+  }
+  power?.touch()
+  jobs.unshift(j)
+  persist(j)
+  return j.id
+}
+const port = Number(process.env.PORT || 4317)
+if (!existsSync(dir + '/token')) writeFileSync(dir + '/token', randomUUID(), { mode: 0o600, flag: 'wx' })
+const secret = readFileSync(dir + '/token', 'utf8').trim()
+if (secret.length < 32) throw Error('Invalid private dashboard key')
+function paired() {
+  try {
+    return JSON.parse(readFileSync(dir + '/phone.json', 'utf8'))
+  } catch {
+    return null
+  }
+}
+const releasing = new Set<string>()
+const server = createServer(async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store')
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'self'; img-src 'self' blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+  )
+  const send = (data: any) => {
+    res.setHeader('Content-Type', 'application/json')
+    res.end(JSON.stringify(data))
+  }
+  try {
+    const path = req.url || '/'
+    const host = req.headers.host
+    const local = [`localhost:${port}`, `127.0.0.1:${port}`].includes(host || '')
+    const phone = local ? null : paired()
+    const origin = phone ? 'https://' + phone.name : null
+    const expected = local ? 'http://' + host : origin
+    if (
+      !expected ||
+      (!local &&
+        ('https://' + host !== origin ||
+          req.headers['x-astra-link'] !== secret ||
+          req.headers['tailscale-user-login'] !== phone.user)) ||
+      (req.headers.origin && req.headers.origin !== expected) ||
+      (req.headers['sec-fetch-site'] === 'cross-site' && !(req.method === 'GET' && path === '/'))
+    ) {
+      res.writeHead(403).end()
+      return
+    }
+    if (
+      local &&
+      (path === '/api' || path.startsWith('/job/')) &&
+      req.headers.authorization !== 'Bearer ' + secret
+    ) {
+      res.writeHead(401).end()
+      return
+    }
+    if (req.method === 'GET') {
+      if (path === '/api')
+        return send({
+          phone: paired()?.name,
+          power: policy(),
+          health: h,
+          jobs: jobs.map(({ logs, summary, ...j }) => j),
+          refreshing,
+        })
+      if (path.startsWith('/job/')) {
+        const [, , id, action] = path.split('/')
+        const j = jobs.find((t) => t.id === id)
+        if (!j || releasing.has(j.id)) throw Error('Task unavailable')
+        if (
+          action &&
+          ['chromium', 'webkit'].includes(action) &&
+          j.initialized &&
+          j.shots?.includes(action)
+        ) {
+          const { stdout } = await promisify(execFile)(
+            'docker',
+            [
+              'run',
+              '--rm',
+              '--network=none',
+              '--cap-drop=ALL',
+              '-v',
+              volume(id) + ':/work:ro',
+              image,
+              'cat',
+              '.git/astra-' + action + '.png',
+            ],
+            { timeout: 15000, encoding: 'buffer', maxBuffer: 6000000 },
+          )
+          if (stdout.readUInt32BE(0) !== 0x89504e47) throw Error('Invalid capture')
+          res.setHeader('Content-Type', 'image/png')
+          res.end(stdout)
+          return
+        }
+        if (
+          action === 'patch' &&
+          j.initialized &&
+          active !== j &&
+          ['Complete', 'Failed', 'Cancelled', 'Paused'].includes(j.status)
+        ) {
+          const { stdout } = await promisify(execFile)(
+            'docker',
+            [
+              'run',
+              '--rm',
+              '--network=none',
+              '--cap-drop=ALL',
+              '-v',
+              volume(id) + ':/work',
+              image,
+              'bash',
+              '-ec',
+              'git add -A && git diff --cached --binary --no-ext-diff astra-base',
+            ],
+            { timeout: 60000, maxBuffer: 50 * 1024 * 1024 },
+          )
+          res.setHeader('Content-Disposition', 'attachment; filename="astra-' + id + '.patch"')
+          res.end(stdout)
+          return
+        }
+        return send(j)
+      }
+      const file = path === '/' ? 'index.html' : path.slice(1)
+      if (
+        !/^(assets\/)?[\w.-]+\.(html|svg|js|css|woff2|webmanifest)$/.test(file) ||
+        !existsSync('dist/' + file)
+      ) {
+        res.writeHead(404).end()
+        return
+      }
+      res.setHeader(
+        'Content-Type',
+        (
+          {
+            js: 'text/javascript',
+            html: 'text/html',
+            css: 'text/css',
+            svg: 'image/svg+xml',
+            woff2: 'font/woff2',
+            webmanifest: 'application/manifest+json',
+          } as any
+        )[file.split('.').pop()!],
+      )
+      res.end(readFileSync('dist/' + file))
+      return
+    }
+    if (
+      req.method !== 'POST' ||
+      path !== '/api' ||
+      req.headers.origin !== expected ||
+      req.headers['content-type'] !== 'application/json'
+    ) {
+      res.writeHead(403).end()
+      return
+    }
+    let body = ''
+    req.setEncoding('utf8')
+    for await (const chunk of req) {
+      body += chunk
+      if (body.length > 50000) throw Error('Request too large')
+    }
+    const d = JSON.parse(body)
+    if (power && d.action === 'pair')
+      return send({ link: power.config.url + '/home#key=' + power.config.owner })
+    if (power?.stopping) throw Error('Shutdown in progress. Use the launcher after shutdown.')
+    if (budgetSpent() && ['keep', 'resume', 'add'].includes(d.action))
+      throw Error('Estimated monthly budget reached. New starts are paused.')
+    if (power && d.action === 'keep') {
+      power.keep()
+      void powerSync()
+      return send({ ok: true })
+    }
+    if (power && d.action === 'shutdown') {
+      await shutdown()
+      return send({ ok: true })
+    }
+    if (d.action === 'refresh') {
+      await refresh()
+      return send(h)
+    }
+    if (d.action === 'pause') {
+      power?.touch()
+      h.paused = !!d.value
+      save('paused', h.paused)
+    } else if (d.action === 'add') {
+      head()
+      return send({ id: create(d) })
+    } else {
+      const j = jobs.find((j) => j.id === d.id)
+      if (!j || releasing.has(j.id)) throw Error('Task unavailable')
+      if (
+        d.action === 'release' &&
+        active !== j &&
+        j.initialized &&
+        ['Cancelled', 'Complete', 'Failed'].includes(j.status)
+      ) {
+        releasing.add(j.id)
+        try {
+          await promisify(execFile)('docker', ['volume', 'rm', volume(j.id)])
+        } finally {
+          releasing.delete(j.id)
+        }
+        j.shots = []
+        j.initialized = false
+        j.released = true
+        log(j, 'Workspace removed')
+      } else if (d.action === 'cancel' && ['Paused', 'Queued', 'Waiting', 'Running'].includes(j.status)) {
+        j.status = 'Cancelled'
+        log(j, 'Cancelled by user')
+        if (active === j) controller?.abort()
+      } else if (
+        d.action === 'resume' &&
+        !j.released &&
+        ['Failed', 'Paused', 'Cancelled', 'Waiting'].includes(j.status) &&
+        active !== j
+      ) {
+        power?.touch()
+        j.status = 'Queued'
+        j.due = Date.now()
+        log(j, 'Resuming from retained workspace')
+      } else throw Error('Task state changed')
+    }
+    send({ ok: true })
+  } catch (e) {
+    res.statusCode = 400
+    send({ error: String(e).slice(0, 350) })
+  }
+})
+server.listen(port, '127.0.0.1', async () => {
+  console.log('Astra http://127.0.0.1:' + port)
+  for (const j of jobs)
+    if (j.status === 'Running') {
+      await stop(j.id)
+      j.status = 'Paused'
+      log(j, 'Server restarted. Review partial work before resuming.')
+    }
+  await refresh()
+  if (power) {
+    await powerSync()
+    setInterval(() => void powerSync(), 30000)
+  }
+  setInterval(tick, 1000)
+  setInterval(refresh, 60000)
+})

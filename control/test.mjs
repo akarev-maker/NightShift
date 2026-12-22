@@ -1,0 +1,18 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { meter, initial, record } from './src/ledger.js'
+test('budget counts wall time once across month boundaries, deallocation and reboot', () => {
+  const s = initial(),
+    t = Date.parse('2027-02-01T02:00Z'),
+    hour = 3600000
+  s.runs = [[t - 3 * hour]]
+  assert.equal(meter(s, t).hours, 2)
+  record(s, 'deallocated', t)
+  assert.equal(meter(s, t + hour).hours, 2)
+  record(s, 'running', t + hour)
+  record(s, 'running', t + hour + 1)
+  assert.equal(meter(s, t + 2 * hour).hours, 3)
+  assert.equal(meter(s, t + 200 * hour).left, 0)
+  s.diskChange = t - 3 * hour
+  assert.ok(Math.abs(meter(s, t).reserved - (1.536 + 0.35 + 28 * 24 * 0.005)) < 0.0001)
+})

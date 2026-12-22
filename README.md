@@ -1,0 +1,74 @@
+# Nightshift
+
+A private, single-owner task queue for Claude Code, Codex and Antigravity. It runs on the Mac or on a separate Linux host. Only the host that runs the queue executes work. A Mac that sleeps cannot run overnight jobs.
+
+## On this Mac
+
+Start Docker Desktop and double-click **Astra.command** in Finder. It starts the local service if necessary and opens the dashboard with a private link. If the tab loses its key, launch it again. Keep the launcher URL, Docker volumes and .data private.
+
+**Connect.command** walks through fresh agent logins. To repeat just one, run `./login.sh claude`, `./login.sh codex` or `./login.sh agy`. Select personal subscription logins. Turn off paid extra usage and automatic credit purchases in the provider accounts. Astra passes no API keys and has no paid fallback. It cannot enforce provider-side spending settings.
+
+**Phone.command** starts Tailscale in a dedicated Docker container. Sign in promptly using the same personal Tailscale account on the phone. Follow Tailscale's HTTPS enablement link if prompted. Open the HTTPS address printed by Serve on the phone with Tailscale connected, then use Add to Home Screen. The private relay requires the owner's Tailscale login, and the server requires the relay key. No public Funnel or port forward is needed. Rerun Phone.command after restarting Docker. Stop remote access with `docker stop astra-relay astra-link`.
+
+## Phone launcher and shutdown
+
+On the private cloud dashboard choose the models, effort and team you want, then open **Phone launcher** and bookmark it in the same browser after pairing. The launcher keeps a bearer key in browser storage. Treat the pairing URL as a secret. Clearing website data requires pairing again. To refresh settings, pair again. **Nightshift.command** opens the same launcher on the Mac with default options. Use the launcher’s Start button or send a task even when the VM is off. No Terminal or Mac needs to stay open. If unpaired, start the VM from Azure or the Mac and open the dashboard with Tailscale.
+
+The Azure Function uses a managed identity scoped to this VM for reading power state, starting and deallocating. Prompt text and settings wait in private Azure Blob storage until the VM acknowledges the task ID. The launcher accepts up to 10 pending submissions and polls for status while starting. The dashboard keeps its own task history. Idle timeout is ten minutes from startup, submission or completion. Keep Running extends the deadline to at least one hour from your tap. Manual shutdown refuses active and immediately due work. Known delayed resets and future jobs are saved as a wake time and checked by a five-minute timer. Pause disables scheduled starts. Reopen the launcher to check status. The independent 7 AM Eastern shutdown can interrupt a job.
+
+Budget estimates use calendar months in UTC, a $100 starting allocation, observed runtime at $0.0752/hour, static IP at $0.005/hour, and a 30 GB disk at $2.40/month before conversion and $1.536/month after. $0.35/month is an allowance for metered services, not guaranteed pricing. Unrelated resources, transfer, delayed state changes, storage transactions and actual provider charges can differ. The $7.50 target pauses new launcher starts and task dispatch when the estimate reaches the target including the monthly reserve. Running jobs may finish. The Azure portal and direct CLI can bypass the launcher. Keep the Azure spending limit on.
+
+## Azure worker
+
+Use **Cloud.command** on the Mac to open the running Azure dashboard through a private SSH tunnel. Keep the Terminal window open while browsing. Closing the window leaves Azure running. The phone opens the cloud HTTPS address directly through Tailscale, even with the Mac asleep. Cloud and Mac have separate queues, sign-ins, and project snapshots. Pick one host per task.
+
+- **CloudConnect.command** opens the subscription login flow on Azure. Finish Claude onboarding in the empty usage directory to allow its built-in usage screen to load.
+- **Cloud-start.command** verifies that the selected Azure subscription is Azure for Students with an enabled spending limit and starts astra-server. Use **Azure.command** if the Azure CLI login expires. To remove that CLI login run `docker run --rm -v astra-azure-cli:/root/.azure mcr.microsoft.com/azure-cli:latest az logout`.
+- **Cloud-stop.command** checks for unfinished jobs before deallocating the VM. It needs Docker Desktop, astra-link and the SSH key in Downloads. On the phone use the Azure portal to start or stop astra-server. Confirm the status is Stopped (deallocated) when finished. The daily shutdown at 7 AM Eastern can interrupt an active run. Review paused work on the next boot.
+- The initial Azure checkout contains only the committed Mossgate snapshot. Jobs do not sync changes between the hosts. Check the revision before starting a task. Download patches and review them against the same revision. Watch free space and remove finished workspaces after saving results.
+
+## How tasks run
+
+- The project defaults to Mossgate. Override ASTRA_REPO with the absolute path of a trusted Git repository and ASTRA_NAME with its label before starting. Each submission pins HEAD. Uncommitted edits, local saves, and .env files are excluded. Remove tracked secrets before use.
+- **Check project** installs dependencies with npm ci, builds the project and launches Chromium and WebKit. For Mossgate it clicks Play in each browser and saves screenshots in History. Other repositories get a browser launch check only. It assumes a Playwright project with a package lock. This smoke test uses no model calls. Enable **Run options → Run npm run qa** separately for full project QA.
+- The first signed-in, enabled agent in Claude → Codex → Antigravity order leads. With helpers it writes assignments, helpers work serially, and the lead integrates. Tasks run one at a time. Limit errors trigger the next lead in the same workspace. Other errors stop for inspection. The provider may reject an unavailable model. Unknown quotas stay unknown. Codex and Gemini check their reported windows, Claude reads its interactive /usage display from an empty directory. If the format changes or access fails, the signed-in badge alone does not guarantee remaining usage. Limit errors also trigger a cooldown. Usage refreshes when the worker is idle. Effort is saved per browser and copied into each job. Auto leaves the CLI default unchanged. Gemini families use the selected effort to choose the matching model ID. Codex exposes levels based on its model catalog. The dropdown also accepts a custom CLI model ID.
+- The queue and recent logs persist in SQLite. Pause holds new starts. Cancel stops the running container. Resume continues with retained files and a fresh agent invocation. A server restart parks interrupted work for review. Each run has an eight-hour timeout. Scheduling uses the browser's local time. A stopped machine must be started separately.
+- Open **History** and download a binary Git patch. Review it, then run `git apply --check /path/to/file.patch` from the original checkout before applying. Astra never applies or pushes changes itself. Delete workspaces after saving results to recover Docker disk space. Deletion is permanent.
+- Commands run unattended with the provider permission bypass flags. Containers run as a non-root user with dropped capabilities and no mounted host project or Docker socket. They have outbound network access and each agent can read its own login volume. This is for trusted code only. Malicious code may leak credentials or modify project files used by another agent. Logs may contain private content. Keep the dashboard on loopback and avoid sharing Docker access.
+
+## Rebuild and verify
+
+Node 26, Docker and Git are required. Run from this directory.
+
+```sh
+npm ci
+npm run build
+docker build -t astra-worker .
+npm test
+node tests/handoff.mjs
+node tests/integration.mjs
+npm start
+```
+
+The integration test needs the configured repo, Docker image, and a writable .data directory. For UI checks use a separate instance (`PORT=4417 ASTRA_DATA=.data/test node server.ts`) and run `node tests/browser.mjs` with Playwright Chromium and WebKit installed. Tests schedule and cancel future jobs in that test instance.
+
+## Optional Ubuntu deployment
+
+The Azure VM is separate. No local credentials, files or queue are synced to it. Rebuild on the VM with a fresh trusted checkout and independent agent logins. Use a private network and a supervised Node service. The Mac relay uses Docker Desktop host networking and is Mac-specific. Keep the Azure daily shutdown enabled. Deallocating stops VM compute costs, while the disk and IP can still use credits. No Azure resource is created, upgraded or started by these scripts.
+
+Run `./deploy/package.sh` on the Mac. Transfer only `.data/astra-linux.tar.gz` to the Linux host over a private connection. Use a dedicated non-root account with Node 26, npm, Git, Docker access, user systemd, and native Tailscale signed into your personal account. Prepare a separate trusted checkout. Use simple paths without spaces. On the host, assuming the package is in your home directory, run
+
+```sh
+mkdir -p ~/Astra
+cd ~/Astra
+tar xzf ~/astra-linux.tar.gz
+ASTRA_REPO="$HOME/Fun_Learn" ./deploy/install.sh
+sudo loginctl enable-linger "$USER"
+./login.sh claude
+./login.sh codex
+./login.sh agy
+sudo tailscale serve --bg 8080
+systemctl --user status astra
+```
+
+Use the private HTTPS address printed by Serve for the Linux dashboard. Check agent status after a minute. Try Check project before submitting work. Keep that dashboard separate from the Mac dashboard to avoid duplicate jobs. To stop the Linux service use `systemctl --user stop astra` after jobs finish. Scheduling in Astra does not power on the VM. Start it separately and leave enough time for work to finish before the configured shutdown. Verify the student credit balance and spending limit before starting.
