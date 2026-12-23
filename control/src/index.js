@@ -158,7 +158,7 @@ async function change(s, d, worker = false) {
     recent: s.recent,
   }
 }
-const dashboard = 'https://astra-cloud.example.ts.net'
+const dashboard = env.DASHBOARD_URL
 const headers = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }
 app.http('power', {
   route: 'power',
