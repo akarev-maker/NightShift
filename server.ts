@@ -19,7 +19,7 @@ import {
   type Job,
   type Health,
 } from './shared.ts'
-import { cli, probe, stop, docker, collaborate, changes, volume, image } from './runner.ts'
+import { cli, probe, watchClaude, stop, docker, collaborate, changes, volume, image } from './runner.ts'
 import { GitHub } from './github.ts'
 import { announcement, device, newKeys, push, stranded, type Device, type Keys, type Note } from './push.ts'
 process.umask(0o077)
@@ -768,8 +768,16 @@ server.listen(port, '127.0.0.1', async () => {
   }
   await refresh()
   setInterval(tick, 1000)
-  // A check starts several containers and new tasks wait for it, so repeat it often only while no agent is ready.
+  let watched = 0
   setInterval(() => {
+    // A task can run for hours, and its usage should be seen going down. Each reading takes a few seconds.
+    if (active) {
+      if (!active.phase?.startsWith(names.claude) || Date.now() - watched < 590000) return
+      watched = Date.now()
+      void watchClaude(h)
+      return
+    }
+    // A check starts several containers and new tasks wait for it, so repeat it often only while no agent is ready.
     if (!h.available.length || Date.now() - (h.checkedAt ?? 0) > 290000) void refresh()
   }, 60000)
 })

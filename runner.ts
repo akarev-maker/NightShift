@@ -15,6 +15,29 @@ const base = [
 ]
 const home = (a: Agent) => ['-v', 'astra-' + a + ':/home/node']
 export const volume = (id: string) => 'astra-work-' + id
+// Antigravity asks Google to confirm its login. Google being slow or down does not mean it signed out.
+const unanswered = (e: any) =>
+  e.killed || (/could not verify saved credentials/i.test(e.stderr) && !/invalid_grant/i.test(e.stderr))
+const inside = (a: Agent, cmd: string[]) =>
+  exec('docker', [...base, ...home(a), image, ...cmd], { timeout: 20000 })
+function claudeWindows(h: Health, windows: ReturnType<typeof parseClaudeUsage>) {
+  h.windows ??= {}
+  h.windows.claude = windows
+  for (const w of windows)
+    if (w.left === 0) h.limits.claude = Math.max(h.limits.claude || 0, w.reset || Date.now() + 1800000)
+}
+// Reads Claude's usage next to a running task. Two programs renewing one login at the same moment could
+// sign it out, so this does nothing when the login is due to renew within 15 minutes.
+const settled = `node -e 'const { claudeAiOauth: o } = JSON.parse(require("fs").readFileSync(process.env.HOME + "/.claude/.credentials.json")); process.exit(o.expiresAt - Date.now() > 900000 ? 0 : 1)' || exit 1\n`
+export async function watchClaude(h: Health) {
+  const windows = await inside('claude', ['bash', '-c', settled + usageCommand]).then(
+    (r) => parseClaudeUsage(r.stdout),
+    () => [],
+  )
+  if (!windows.length) return
+  claudeWindows(h, windows)
+  h.checkedAt = Date.now()
+}
 export async function probe(h: Health) {
   h.worker = await exec('docker', ['image', 'inspect', image], { timeout: 8000 }).then(
     () => true,
@@ -33,19 +56,18 @@ export async function probe(h: Health) {
           codex: ['codex', 'login', 'status'],
           agy: ['agy', 'login', '--status'],
         }[a]
-        const run = (cmd: string[]) =>
-          exec('docker', [...base, ...home(a), image, ...cmd], { timeout: 20000 })
-        const r = await run(args)
+        const run = (cmd: string[]) => inside(a, cmd)
+        const r = await run(args).catch((e) => {
+          if (a === 'agy' && unanswered(e)) return { stdout: '', stderr: '' }
+          throw e
+        })
         if (a === 'claude' && JSON.parse(r.stdout).authMethod !== 'claude.ai') return false
         if (a === 'claude') {
           const windows = await run(['bash', '-c', usageCommand]).then(
             (r) => parseClaudeUsage(r.stdout),
             () => [],
           )
-          h.windows!.claude = windows
-          for (const w of windows)
-            if (w.left === 0)
-              h.limits.claude = Math.max(h.limits.claude || 0, w.reset || Date.now() + 1800000)
+          claudeWindows(h, windows)
         }
         if (a === 'codex' && !/using ChatGPT/i.test(r.stderr + r.stdout)) return false
         if (a === 'codex') {
@@ -72,14 +94,17 @@ export async function probe(h: Health) {
               h.limits.codex = Math.max(h.limits.codex || 0, w.resetsAt * 1000 || Date.now() + 1800000)
         }
         if (a === 'agy') {
-          const buckets = JSON.parse((await run(['agy', 'usage', '--json'])).stdout).command.data.groups[0]
-            .buckets
-          h.windows!.agy = buckets.map((b: any) => ({
+          const buckets = await run(['agy', 'usage', '--json'])
+            .then((r) => JSON.parse(r.stdout).command.data.groups[0].buckets as any[])
+            .catch(() => [])
+          h.windows!.agy = buckets.map((b) => ({
             label: b.window === 'weekly' ? 'Weekly' : b.window === '5h' ? '5 hours' : b.window,
             left: b.remaining_fraction * 100,
             reset: Date.parse(b.reset_time),
           }))
-          h.remaining = Math.min(...buckets.map((b: any) => b.remaining_fraction)) * 100
+          h.remaining = buckets.length
+            ? Math.min(...buckets.map((b) => b.remaining_fraction)) * 100
+            : undefined
           for (const b of buckets)
             if (b.remaining_fraction <= 0)
               h.limits.agy = Math.max(h.limits.agy || 0, Date.parse(b.reset_time))

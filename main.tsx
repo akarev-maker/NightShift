@@ -559,7 +559,7 @@ function App() {
                 {state.refreshing
                   ? 'Updating…'
                   : jobs.some((j) => j.status === 'Running')
-                    ? 'Updates after this task'
+                    ? 'Claude updates about every 10 minutes while it works, the rest after this task'
                     : 'Updates every 5 minutes while idle'}
               </p>
             )}
